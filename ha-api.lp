@@ -57,6 +57,128 @@ local function get_sid()
     return nil
 end
 
+local function json_error(msg)
+    return '{"error":"' .. tostring(msg):gsub("\\", "\\\\"):gsub('"', '\\"') .. '"}'
+end
+
+-- Turn curl's exit status into something an operator can act on.
+--
+-- Everything on this page except the status file goes through curl_local, so
+-- when the :8887 API is not answering, EVERY control fails at once -- and all
+-- each one used to say was "toggle failed" / "unreachable", with no hint that
+-- they share a cause or what that cause is. Reported from a three-node cluster
+-- where the failover toggle, the DHCP master override, the VIP toggle and the
+-- sync toggles were all dead and the member list sat on "Loading..." forever.
+-- curl already knows which failure it was; the fix is to stop throwing it away.
+-- Why pihole-FTL could not start the helper process at all.
+--
+-- io.popen returns nil plus "<the whole command>: <strerror>" when fork or the
+-- pipe fails -- a process limit, not a missing curl. The command carries the
+-- caller's session id, so only a short, quote-free strerror tail is ever shown:
+-- these messages get pasted into forum posts.
+local function spawn_errtext(err)
+    if type(err) ~= "string" then return nil end
+    local tail = err:match(":%s*([^:]+)%s*$")
+    if not tail then return nil end
+    tail = tail:gsub("^%s+", ""):gsub("%s+$", "")
+    if #tail == 0 or #tail > 80 then return nil end
+    if tail:find("[\"'<>]") or tail:find("sid=") or tail:find("http") then return nil end
+    return tail
+end
+
+local function spawn_reason(err)
+    local why = spawn_errtext(err)
+    return "pihole-FTL could not start curl to reach the pihole-ha API" ..
+           (why and (" (" .. why .. ")") or "") ..
+           ". The API itself may be fine: this is pihole-FTL unable to spawn a " ..
+           "process, which usually means it is at a limit (open files, " ..
+           "processes or memory)."
+end
+
+local function curl_reason(code, where, timeout)
+    if code == "7" then
+        return "cannot connect to the pihole-ha API on " .. where .. ". " ..
+               "On a package install, pihole-ha-dash is not running. In Docker, " ..
+               "the sidecar must share the Pi-hole container's network " ..
+               "(network_mode: service:pihole, or pid/network on the host)."
+    elseif code == "28" then
+        return "the pihole-ha API on " .. where .. " did not answer within " ..
+               tostring(timeout) .. "s."
+    elseif code == "52" or code == "56" then
+        return "the pihole-ha API on " .. where .. " accepted the connection " ..
+               "and then sent nothing back -- check the sidecar's log for a " ..
+               "crashed pihole-ha-dash."
+    elseif code == "127" then
+        return "curl is not installed where pihole-FTL runs (in Docker, that " ..
+               "is inside the Pi-hole container), so this panel cannot reach " ..
+               "the pihole-ha API at all."
+    elseif code == "0" then
+        return "the pihole-ha API on " .. where .. " answered with nothing."
+    end
+    return "the pihole-ha API on " .. where .. " could not be read (curl exit " ..
+           tostring(code) .. ")."
+end
+
+-- One curl, carrying back either the body or the reason it failed.
+--
+-- The exit status comes back in the stream itself: io.popen's close() does not
+-- report it portably across the Lua builds Pi-hole ships. A spawn that fails
+-- outright is reported as such instead of as a missing curl -- three bare-metal
+-- nodes on the forum hit that, intermittently, and the page blamed curl.
+local function curl_fetch(url, timeout, where)
+    local cmd = "curl -s --max-time " .. timeout .. " '" .. url ..
+                "' 2>/dev/null; printf '\\n--ha-exit:%s' $?"
+    local handle, perr = io.popen(cmd)
+    if not handle then
+        -- A spawn refused on a momentary burst of pipes or processes usually
+        -- succeeds immediately after, so one retry keeps a flicker off a page
+        -- that polls six endpoints every few seconds.
+        handle, perr = io.popen(cmd)
+    end
+    if not handle then
+        return nil, json_error(spawn_reason(perr))
+    end
+    local result = handle:read("*a") or ""
+    handle:close()
+    local code = result:match("%-%-ha%-exit:(%d+)%s*$")
+    local body = (result:gsub("\n?%-%-ha%-exit:%d+%s*$", ""))
+    if body and #body > 0 then return body end
+    return nil, json_error(curl_reason(code or "?", where, timeout)), code
+end
+
+-- Nothing is listening in either place, so this is not a namespace split and
+-- the only cause left is a dash that is not running.
+local function unreachable_reason(host)
+    return "cannot connect to the pihole-ha API, on 127.0.0.1:8887 or " ..
+           host .. ":8887. pihole-ha-dash is not answering on either: on a " ..
+           "package install check 'systemctl status pihole-ha-dash', in " ..
+           "Docker check that the pihole-ha sidecar container is running."
+end
+
+-- The address this node's own :8887 API answers on, when loopback is not it.
+--
+-- This page runs inside pihole-FTL; the API runs in the pihole-ha sidecar. The
+-- shipped compose puts both on the host network, so one loopback serves both --
+-- but a Pi-hole container on a bridge network has a loopback of its own with
+-- nothing on it, and then every control on the page fails with "cannot connect"
+-- while curl on the host answers fine (reported from a three-node cluster on
+-- bridge networking; reproduced in a bridge container: loopback gives curl exit
+-- 7, the host's own LAN address answers). What the two always share is
+-- /run/pihole-ha, and the sidecar's status file there names an address that
+-- does work, since the dash binds 0.0.0.0. Only IPv4 is matched, which is all
+-- nodes.conf accepts, and the pattern admits nothing but digits and dots, so
+-- the value is safe to interpolate into the shell'd curl URL.
+local function node_api_host()
+    local content = read_file("/run/pihole-ha/status.json")
+    if not content then return nil end
+    local node = content:match('"node"%s*:%s*{(.-)}')
+    if not node then return nil end
+    local ip = node:match('"ip"%s*:%s*"(%d+%.%d+%.%d+%.%d+)"')
+    if not ip or ip == "127.0.0.1" then return nil end
+    return ip
+end
+
+-- Returns the response body, or nil plus a JSON error naming the cause.
 local function curl_local(endpoint, timeout)
     -- Forward the caller's session so the :8887 backend authorizes writes on
     -- password-protected Pi-holes. Harmless on endpoints that don't require it.
@@ -65,13 +187,21 @@ local function curl_local(endpoint, timeout)
         local sep = endpoint:find("?", 1, true) and "&" or "?"
         endpoint = endpoint .. sep .. "sid=" .. url_encode(sid)
     end
-    local handle = io.popen("curl -s --max-time " .. (timeout or 4) ..
-        " 'http://127.0.0.1:8887" .. endpoint .. "' 2>/dev/null")
-    if not handle then return nil end
-    local result = handle:read("*a")
-    handle:close()
-    if result and #result > 0 then return result end
-    return nil
+    timeout = timeout or 4
+    local body, err, code = curl_fetch("http://127.0.0.1:8887" .. endpoint,
+                                       timeout, "127.0.0.1:8887")
+    if body then return body end
+    -- Only a refused connection is retried elsewhere: a timeout or a dropped
+    -- connection means something IS listening on loopback, and asking a second
+    -- address about a dash that is mid-crash would only mislabel the fault.
+    if code ~= "7" then return nil, err end
+    local host = node_api_host()
+    if not host then return nil, err end
+    local body2, err2, code2 = curl_fetch("http://" .. host .. ":8887" .. endpoint,
+                                          timeout, host .. ":8887")
+    if body2 then return body2 end
+    if code2 == "7" then return nil, json_error(unreachable_reason(host)) end
+    return nil, err2
 end
 
 local function read_nodes_conf()
@@ -109,12 +239,11 @@ end
 
 local function curl_primary_manifest()
     local primary = read_sync_primary()
-    local handle = io.popen("curl -s --max-time 4 http://" .. primary .. ":8887/api/sync/manifest 2>/dev/null")
-    if not handle then return nil end
-    local result = handle:read("*a")
-    handle:close()
-    if result and #result > 0 then return result end
-    return nil
+    if not primary or #primary == 0 then
+        return nil, json_error("no sync primary is configured on this node.")
+    end
+    return curl_fetch("http://" .. primary .. ":8887/api/sync/manifest", 4,
+                      primary .. ":8887")
 end
 
 local action = get_param("action") or ""
@@ -122,7 +251,7 @@ local action = get_param("action") or ""
 if action == "status" then
     -- Read status file directly (fast, no HTTP call needed)
     local content = read_file("/run/pihole-ha/status.json")
-    mg.write(content or '{"error":"no status file"}')
+    mg.write(content or err or '{"error":"no status file"}')
 
 elseif action == "agent-status" then
     local target = get_param("ip")
@@ -150,49 +279,49 @@ elseif action == "agent-status" then
     end
 
 elseif action == "version" then
-    local content = curl_local("/api/version")
-    mg.write(content or '{"local":"unknown","latest":"","update_available":false}')
+    local content, err = curl_local("/api/version")
+    mg.write(content or err or '{"local":"unknown","latest":"","update_available":false}')
 
 elseif action == "sync-config" then
     -- Proxy to local dash API (handles config parsing)
-    local content = curl_local("/api/sync/config")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/sync/config")
+    mg.write(content or err or '{"error":"unreachable"}')
 
 elseif action == "sync-manifest" then
     -- Always fetch from sync primary since only it builds payloads
-    local content = curl_primary_manifest()
-    mg.write(content or '{"error":"no manifest"}')
+    local content, err = curl_primary_manifest()
+    mg.write(content or err or '{"error":"no manifest"}')
 
 elseif action == "toggle" then
     local key = get_param("key") or ""
     -- Validate key is alphanumeric only
     if key:match("^%a+$") then
-        local content = curl_local("/api/sync/toggle/" .. key)
-        mg.write(content or '{"error":"toggle failed"}')
+        local content, err = curl_local("/api/sync/toggle/" .. key)
+        mg.write(content or err or '{"error":"toggle failed"}')
     else
         mg.write('{"error":"invalid key"}')
     end
 
 elseif action == "sync-now" then
-    local content = curl_local("/api/sync/now")
-    mg.write(content or '{"error":"sync failed"}')
+    local content, err = curl_local("/api/sync/now")
+    mg.write(content or err or '{"error":"sync failed"}')
 
 elseif action == "set-interval" then
     local minutes = get_param("minutes") or ""
     if minutes:match("^%d+$") then
-        local content = curl_local("/api/sync/interval?minutes=" .. minutes)
-        mg.write(content or '{"error":"interval set failed"}')
+        local content, err = curl_local("/api/sync/interval?minutes=" .. minutes)
+        mg.write(content or err or '{"error":"interval set failed"}')
     else
         mg.write('{"error":"invalid interval"}')
     end
 
 elseif action == "notify-config" then
-    local content = curl_local("/api/notify/config")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/notify/config")
+    mg.write(content or err or '{"error":"unreachable"}')
 
 elseif action == "notify-toggle" then
-    local content = curl_local("/api/notify/toggle")
-    mg.write(content or '{"error":"toggle failed"}')
+    local content, err = curl_local("/api/notify/toggle")
+    mg.write(content or err or '{"error":"toggle failed"}')
 
 elseif action == "notify-save" then
     local enabled = get_param("enabled") or "false"
@@ -202,66 +331,78 @@ elseif action == "notify-save" then
     local dhcp_enabled = get_param("dhcp_enabled") or "true"
     local dhcp_macs = get_param("dhcp_macs") or ""
     local dhcp_hosts = get_param("dhcp_hosts") or ""
-    local content = curl_local("/api/notify/save?enabled=" .. url_encode(enabled) .. "&user=" .. url_encode(user) .. "&token=" .. url_encode(token) .. "&title=" .. url_encode(title) .. "&dhcp_enabled=" .. url_encode(dhcp_enabled) .. "&dhcp_macs=" .. url_encode(dhcp_macs) .. "&dhcp_hosts=" .. url_encode(dhcp_hosts))
-    mg.write(content or '{"error":"save failed"}')
+    local content, err = curl_local("/api/notify/save?enabled=" .. url_encode(enabled) .. "&user=" .. url_encode(user) .. "&token=" .. url_encode(token) .. "&title=" .. url_encode(title) .. "&dhcp_enabled=" .. url_encode(dhcp_enabled) .. "&dhcp_macs=" .. url_encode(dhcp_macs) .. "&dhcp_hosts=" .. url_encode(dhcp_hosts))
+    mg.write(content or err or '{"error":"save failed"}')
 
 elseif action == "notify-dhcp-hosts" then
-    local content = curl_local("/api/dhcp/hosts")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/dhcp/hosts")
+    mg.write(content or err or '{"error":"unreachable"}')
 
 elseif action == "notify-test" then
-    local content = curl_local("/api/notify/test")
-    mg.write(content or '{"error":"test failed"}')
+    local content, err = curl_local("/api/notify/test")
+    mg.write(content or err or '{"error":"test failed"}')
 
 elseif action == "master-config" then
-    local content = curl_local("/api/dhcp/master-config")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/dhcp/master-config")
+    mg.write(content or err or '{"error":"unreachable"}')
 
 elseif action == "set-master" then
     local ip = get_param("ip") or ""
     if ip == "auto" or ip:match("^%d+%.%d+%.%d+%.%d+$") then
-        local content = curl_local("/api/dhcp/master?ip=" .. ip)
-        mg.write(content or '{"error":"set-master failed"}')
+        local content, err = curl_local("/api/dhcp/master?ip=" .. ip)
+        mg.write(content or err or '{"error":"set-master failed"}')
     else
         mg.write('{"error":"invalid value"}')
     end
 
 elseif action == "ha-config" then
-    local content = curl_local("/api/ha/config")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/ha/config")
+    mg.write(content or err or '{"error":"unreachable"}')
 
 elseif action == "ha-toggle" then
-    local content = curl_local("/api/ha/toggle")
-    mg.write(content or '{"error":"toggle failed"}')
+    local content, err = curl_local("/api/ha/toggle")
+    mg.write(content or err or '{"error":"toggle failed"}')
 
 elseif action == "priority-config" then
-    local content = curl_local("/api/priority/config")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/priority/config")
+    mg.write(content or err or '{"error":"unreachable"}')
 
 elseif action == "set-priority" then
     local nodes = get_param("nodes") or ""
     -- Validate: only digits, dots, and commas
     if nodes:match("^[%d%.,]+$") then
-        local content = curl_local("/api/priority/set?nodes=" .. nodes)
-        mg.write(content or '{"error":"set-priority failed"}')
+        local content, err = curl_local("/api/priority/set?nodes=" .. nodes)
+        mg.write(content or err or '{"error":"set-priority failed"}')
     else
         mg.write('{"error":"invalid node list"}')
     end
 
 elseif action == "vip-config" then
-    local content = curl_local("/api/vip/config")
-    mg.write(content or '{"error":"unreachable"}')
+    local content, err = curl_local("/api/vip/config")
+    mg.write(content or err or '{"error":"unreachable"}')
+
+elseif action == "vip-set" then
+    -- Digits and dots only, so the value is safe in the shell'd curl URL. The
+    -- backend does the real validation. It waits for every peer's answer (up
+    -- to 5s each, in parallel), hence the longer timeout.
+    local ip = get_param("ip") or ""
+    if ip:match("^%d+%.%d+%.%d+%.%d+$") then
+        local content, err = curl_local("/api/vip/set?ip=" .. ip, 14)
+        mg.write(content or err or '{"error":"VIP change failed"}')
+    else
+        mg.write('{"error":"not a valid IPv4 address"}')
+    end
 
 elseif action == "vip-toggle" then
-    local content = curl_local("/api/vip/toggle")
-    mg.write(content or '{"error":"toggle failed"}')
+    local content, err = curl_local("/api/vip/toggle")
+    mg.write(content or err or '{"error":"toggle failed"}')
 
 elseif action == "leave" then
     local ip = get_param("ip") or ""
     if ip:match("^%d+%.%d+%.%d+%.%d+$") then
         -- Rewrites config and restarts the daemon on every member; 4s is tight.
-        local content = curl_local("/api/nodes/leave?node=" .. ip, 15)
-        mg.write(content or '{"error":"leave failed"}')
+        local content, err = curl_local("/api/nodes/leave?node=" .. ip, 15)
+        mg.write(content or err or '{"error":"leave failed"}')
     else
         mg.write('{"error":"invalid IP"}')
     end
@@ -270,8 +411,8 @@ elseif action == "join" then
     local ip = get_param("ip") or ""
     -- Accepts IP or IP:PORT (Pi-hole web port of the joining node).
     if ip:match("^%d+%.%d+%.%d+%.%d+$") or ip:match("^%d+%.%d+%.%d+%.%d+:%d+$") then
-        local content = curl_local("/api/nodes/join?node=" .. ip, 15)
-        mg.write(content or '{"error":"join failed"}')
+        local content, err = curl_local("/api/nodes/join?node=" .. ip, 15)
+        mg.write(content or err or '{"error":"join failed"}')
     else
         mg.write('{"error":"invalid IP"}')
     end
@@ -280,8 +421,8 @@ elseif action == "promote" then
     local ip = get_param("ip") or ""
     -- Validate IP format (digits and dots only)
     if ip:match("^%d+%.%d+%.%d+%.%d+$") then
-        local content = curl_local("/api/sync/promote?ip=" .. ip)
-        mg.write(content or '{"error":"promote failed"}')
+        local content, err = curl_local("/api/sync/promote?ip=" .. ip)
+        mg.write(content or err or '{"error":"promote failed"}')
     else
         mg.write('{"error":"invalid IP"}')
     end
@@ -295,8 +436,8 @@ elseif action == "set-auth" then
         -- _validate_sid (5s) < this (10s) < the browser's ajax (15s). If an outer
         -- budget is the smaller one it fires first, and the specific reason the
         -- inner layer worked out is thrown away in favour of a bare timeout.
-        local content = curl_local("/api/auth/set?ip=" .. url_encode(ip) .. "&password=" .. url_encode(password), 10)
-        mg.write(content or '{"error":"auth save failed"}')
+        local content, err = curl_local("/api/auth/set?ip=" .. url_encode(ip) .. "&password=" .. url_encode(password), 10)
+        mg.write(content or err or '{"error":"auth save failed"}')
     else
         mg.write('{"error":"invalid IP"}')
     end

@@ -8,7 +8,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = (ROOT / "pihole-ha-sync-pull").read_text()
-PREFLIGHT = SOURCE[SOURCE.index('mkdir -p "$SYNC_DIR"'):SOURCE.index("# Determine this node's index")]
+PREFLIGHT = SOURCE[SOURCE.index('mkdir -p "$SYNC_DIR" "$SYNC_BLOB_DIR"'):SOURCE.index("# Determine this node's index")]
 GRAVITY = SOURCE[SOURCE.index("# Check if gravity.db changed"):SOURCE.index("# Apply FTL settings AFTER")]
 SETTINGS = SOURCE[SOURCE.index("# Restart FTL after settings apply"):SOURCE.index("# Cleanup\n")]
 
@@ -29,7 +29,7 @@ class SyncReloadTests(unittest.TestCase):
 set -uo pipefail
 SYNC_DIR="$TEST_ROOT/run"
 SYNC_BLOB_DIR="$TEST_ROOT/blobs"
-FTL_RELOAD_PENDING="$TEST_ROOT/ftl-reload-pending"
+
 STAGING_DIR="$TEST_ROOT/staging"
 COMP_GRAVITY=true
 REMOTE_GRAVITY_MD5=""
@@ -39,7 +39,9 @@ log_info() { printf '%s\n' "$*"; }
 log_error() { printf '%s\n' "$*"; }
 log_warn() { printf '%s\n' "$*"; }
 gravity_is_sane() { return 0; }
-chown() { :; }
+platform_pihole_owner() { printf '%s:%s\n' "$(id -u)" "$(id -g)"; }
+platform_chown_checked() { :; }
+_record_pull() { printf '%s\n' "$1" > "$TEST_ROOT/pull-state"; }
 sync() { :; }
 platform_ftl_restart() {
     printf 'reload\n' >> "$TEST_ROOT/calls"
@@ -64,7 +66,7 @@ platform_ftl_restart() {
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual((self.root / "calls").read_text().splitlines(), ["reload", "reload"])
         self.assertIn("APPLY_FAILED=false", second.stdout)
-        self.assertFalse((self.root / "ftl-reload-pending").exists())
+        self.assertFalse((self.root / "run/ftl-reload-pending").exists())
 
     def test_failed_settings_reload_is_recorded_and_retried_without_payload(self):
         first = self.pull(False, apply_gravity=False, apply_settings=True)
@@ -73,17 +75,18 @@ platform_ftl_restart() {
         second = self.pull(True, apply_gravity=False)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual((self.root / "calls").read_text().splitlines(), ["reload", "reload"])
-        self.assertFalse((self.root / "ftl-reload-pending").exists())
+        self.assertFalse((self.root / "run/ftl-reload-pending").exists())
 
     def test_retry_failure_preserves_debt_until_a_later_success(self):
         self.pull(False)
         second = self.pull(False, apply_gravity=False)
         self.assertEqual(second.returncode, 1, second.stdout + second.stderr)
-        self.assertTrue((self.root / "ftl-reload-pending").exists())
+        self.assertTrue((self.root / "run/ftl-reload-pending").exists())
+        self.assertEqual((self.root / "pull-state").read_text().strip(), "stale")
         third = self.pull(True, apply_gravity=False)
         self.assertEqual(third.returncode, 0, third.stderr)
         self.assertEqual(len((self.root / "calls").read_text().splitlines()), 3)
-        self.assertFalse((self.root / "ftl-reload-pending").exists())
+        self.assertFalse((self.root / "run/ftl-reload-pending").exists())
 
     def test_unchanged_database_without_reload_debt_does_not_reload(self):
         (self.root / "gravity.db").write_text("new database")

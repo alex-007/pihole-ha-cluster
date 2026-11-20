@@ -200,11 +200,19 @@ address, so a VIP the sidecar adds to the host NIC is answered by it.
 the process can see, which is right on a host-mode sidecar and wrong anywhere
 else, so set it explicitly if the daemon logs `Unknown IP`.
 
-Two caveats. Peers reach this node's Pi-hole API on the **published** port, so
-list it in `PIHOLE_HA_NODES` as `IP:PORT`. And DHCP failover with a relay such
+Three caveats. Peers reach this node's Pi-hole API on the **published** port, so
+list it in `PIHOLE_HA_NODES` as `IP:PORT`. DHCP failover with a relay such
 as `dhcp-helper` in front of a bridged Pi-hole is untested here — the toggling
 of `dhcp.active` is just FTL config and should work, but nobody has reported
 back on it.
+
+And the HA panel runs inside your Pi-hole container, where `127.0.0.1:8887` is
+that container's own loopback with nothing listening on it. From v3.19.34 the
+panel falls back to the node address in the sidecar's status file, so the
+controls work unchanged — as long as the host firewall lets the bridge network
+reach the host's LAN address on port 8887. Before v3.19.34 every control on the
+page failed with `cannot connect to the pihole-ha API on 127.0.0.1:8887` while
+`curl` on the host answered normally.
 
 Don't run `docker-install.sh` for this: it rewrites your Pi-hole service to
 host networking, which is the thing you are avoiding. Add the sidecar service
@@ -329,9 +337,31 @@ Same value on both — the node whose IP comes first in the list is primary.
 
 ## Management
 
-- **Dashboard:** `http://<node-ip>:8887/`
+- **Service check:** `curl http://<node-ip>:8887/` — identifies the sidecar and lists its endpoints (the UI is the **HA** tab in Pi-hole's admin, not this port)
 - **Status API:** `curl http://<node-ip>:8887/api/status`
 - **Logs:** `docker compose logs -f pihole-ha`
+
+## Updating
+
+The sidecar runs from an image, so it is updated on the **Docker host**, from
+your checkout of this repo — not with `pihole-ha update` inside the container
+(that is the bare-metal updater; in the container it now refuses and prints
+these steps):
+
+```bash
+git pull
+cd docker
+docker compose build pihole-ha
+docker compose up -d pihole-ha
+docker compose restart
+docker compose up -d
+```
+
+`restart` takes Pi-hole with it on purpose: the HA page is copied into the
+Pi-hole container only when that container starts. The final `up -d` starts
+anything the restart left stopped. Expect a few seconds without DNS on that
+node, so do one node at a time. `sudo bash docker-install.sh` → **Update** runs
+the same steps (after your `git pull`).
 
 ## Admin Panel Integration
 
@@ -356,5 +386,6 @@ docker compose restart
 
 - **`network_mode: host` is required.** Bridge mode won't work — DHCP needs broadcast access and VIP needs to manage host network interfaces.
 - **Port conflicts:** With host networking, Pi-hole binds directly to ports 53 and the configured web port. If port 80 is in use, set `PIHOLE_WEB_PORT` to a different port (e.g., 8081) and add `:PORT` to this node in `PIHOLE_HA_NODES`.
+- **DHCP settings in the Pi-hole container's environment:** with DHCP failover on, do not set `FTLCONF_dhcp_active` — pihole-ha switches DHCP itself, and a forced value cannot be switched at all. From v3.19.38 the Pi-hole container's entrypoint wrapper drops it at start and moves `FTLCONF_dhcp_start`/`end`/`router` and the other scalar `FTLCONF_dhcp_*` settings into `pihole.toml`, because the sidecar cannot see that container's environment: before that, a forced `active` left the node serving DHCP after a "successful" stand-down, and a range given only that way made takeover fail with `DHCP start address is not valid`. The wrapper says what it did in the Pi-hole container's log. DNS-only clusters are left untouched.
 - **Config persistence:** The `/etc/pihole-ha` volume preserves config across container restarts. Set `PIHOLE_HA_FORCE_CONFIG=true` to regenerate from env vars on every start.
 - **Slow peer logins:** Pi-hole hashes the app password deliberately slowly, so on a small or busy host a peer login can take many seconds. If the log reports a login timeout, raise `PIHOLE_HA_AUTH_TIMEOUT` (default 10s) rather than assuming the hardware is inadequate. `PIHOLE_HA_AUTH_RETRY_SEC` (default 60s) controls how long a failed login waits before being retried. Editing `nodes.conf` inside the volume works too, but `PIHOLE_HA_FORCE_CONFIG=true` regenerates it — the env vars are the durable place.

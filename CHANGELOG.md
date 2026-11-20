@@ -2,6 +2,70 @@
 
 All notable changes to pihole-ha, newest first. Versions are the `vMAJOR.MINOR.PATCH` release tags in git; the current one drives the "update available" badge in the HA panel.
 
+## v3.19.48 — 2026-11-19
+- Stop reading dig's timeout text as a resolved address
+
+## v3.19.47 — 2026-11-18
+- Reach this node's Pi-hole API when its access list excludes loopback
+
+## v3.19.46 — 2026-11-17
+- Find this node's own Pi-hole API on whatever address it listens
+
+## v3.19.45 — 2026-11-17
+- Send failover notifications in Docker, and say why a write was refused
+
+## v3.19.44 — 2026-11-16
+- Keep the last-pull record whole when two sync pulls overlap
+
+## v3.19.43 — 2026-11-16
+- Set the VIP address from the panel, and make VIP settings reach every node
+
+## v3.19.42 — 2026-11-16
+- Show an unreadable reply instead of guessing it was the login page
+
+## v3.19.41 — 2026-11-16
+- Refuse to update inside the container, and keep logs out of API replies
+- Remove browser-test snapshots that were committed by accident
+
+## v3.19.40 — 2026-11-15
+- Stop telling a DNS-only cluster its VIP needs Pi-hole DHCP
+
+## v3.19.39 — 2026-11-15
+- Leave the DHCP Master box out of a DNS-only cluster
+
+## v3.19.38 — 2026-11-15
+- Take what the forks got right: a clean port, an owed reload, DHCP env
+
+## v3.19.37 — 2026-11-15
+- Repair a config directory an older installer locked to 0700
+
+## v3.19.36 — 2026-11-15
+- Stop a saved peer password from locking the panel out of its own config
+
+## v3.19.35 — 2026-11-15
+- Ask pihole-FTL for one process at a time, and require the second node
+
+## v3.19.34 — 2026-11-14
+- Reach this node's API at its own address when loopback has nothing on it
+
+## v3.19.33 — 2026-11-12
+- Stop advertising the VIP as the DHCP server identifier
+
+## v3.19.32 — 2026-11-12
+- Report a failed spawn as one, not as a missing curl
+
+## v3.19.31 — 2026-11-12
+- Let the viewer choose the clock instead of pinning it
+
+## v3.19.30 — 2026-11-12
+- Say why a control failed instead of leaving it looking busy
+
+## v3.19.29 — 2026-11-10
+- Give the swapped gravity.db the ownership FTL needs
+
+## v3.19.28 — 2026-11-09
+- Let the sync speak in the container log
+
 ## v3.19.27 — 2026-11-06
 - Deliver the FTL reload, instead of reporting one that never happened
 

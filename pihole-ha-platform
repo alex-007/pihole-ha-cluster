@@ -85,6 +85,67 @@ gravity_is_sane() {
     return 0
 }
 
+# The numeric uid:gid that owns the files FTL writes on THIS node.
+#
+# `chown pihole:pihole` is wrong twice over. The sidecar is Alpine and has no
+# pihole user at all, so the name does not resolve and the chown fails; the
+# failure was swallowed, the swapped gravity.db stayed root-owned mode 640, and
+# FTL -- uid 1000 in the pihole container, 998 on a package install -- could no
+# longer open its own blocklist:
+#
+#   gravityDB_open() - SQL error: unable to open database file
+#   Cannot read gravity database at /etc/pihole/gravity.db - file does not
+#   exist or is not readable
+#
+# Blocking off, "database_error" from /api/groups, negative counts in Group
+# management, and a pull that reported status=ok while doing it.
+#
+# So resolve the owner numerically from a file FTL writes itself, rather than
+# from a name this container may not know. pihole.toml is rewritten by FTL on
+# every start, so its owner IS FTL's uid -- including on containers started with
+# a non-default PIHOLE_UID. gravity.db is only a fallback because a node already
+# broken this way has a root-owned one; preferring pihole.toml is what lets the
+# next pull repair it. Deployments where FTL genuinely runs as root answer 0:0,
+# which is correct for them -- that is why root is a last resort and not a
+# rejected answer.
+platform_pihole_owner() {
+    local p own fallback=""
+    for p in /etc/pihole/pihole.toml /etc/pihole/gravity.db /etc/pihole; do
+        own="$(stat -c '%u:%g' "$p" 2>/dev/null)" || continue
+        [[ "$own" =~ ^[0-9]+:[0-9]+$ ]] || continue
+        if [[ "$own" == "0:0" ]]; then
+            [[ -n "$fallback" ]] || fallback="$own"
+            continue
+        fi
+        printf '%s' "$own"
+        return 0
+    done
+    [[ -n "$fallback" ]] || return 1
+    printf '%s' "$fallback"
+}
+
+# chown that reports the truth. Takes a numeric uid:gid, applies it, and then
+# reads the file back: a chown that cannot resolve its target, or that no-ops
+# because we are not root, must not pass for success -- that is exactly how a
+# file FTL cannot read got promoted over a working one.
+platform_chown_checked() {
+    local spec="$1" file="$2"
+    [[ "$spec" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    chown "$spec" "$file" 2>/dev/null || return 1
+    [[ "$(stat -c '%u:%g' "$file" 2>/dev/null)" == "$spec" ]]
+}
+
+# notify.conf holds the Pushover token, so it stays root-owned and 0640 -- but
+# the DHCP hook that reads it runs as FTL's user, so the GROUP has to be FTL's
+# group. By name that is "pihole", which the sidecar cannot resolve any more
+# than it can resolve the owner, and a root:root notify.conf reads as zero
+# settings: notifications quietly stop instead of failing.
+platform_chown_notify_conf() {
+    local f="${1:-/etc/pihole-ha/notify.conf}" own
+    own="$(platform_pihole_owner)" || return 1
+    platform_chown_checked "0:${own#*:}" "$f"
+}
+
 # Is this node actually blocking right now?
 #
 # ping, port 53, the API and DHCP all pass on a Pi-hole whose blocklist has been
@@ -169,14 +230,24 @@ blocking_canary() {
         printf 'unknown'
         return 0
     fi
-    local ours d ans routable=0 last=""
+    local ours d out ans routable=0 asked=0 unanswered=0 last=""
     ours="$(ip -4 -o addr show 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | paste -sd' ' -)"
     while read -r d; do
         [[ -n "$d" ]] || continue
+        asked=$(( asked + 1 ))
         # WITH recursion: under +norecurse an unblocked name only answers from
         # cache, so the check would flip on cache state alone.
-        ans="$(dig +short +time=2 +tries=1 @127.0.0.1 "$d" A 2>/dev/null | tail -1)"
-        [[ -z "$ans" || "$ans" == "0.0.0.0" || "$ans" == "::" ]] && continue
+        out="$(dig +short +time=2 +tries=1 @127.0.0.1 "$d" A 2>/dev/null)"
+        # dig +short prints its own failures on stdout (";; no servers could be
+        # reached", ";; communications error"). That is "no answer", and it was
+        # being read as the address the name resolved to -- a "Not Blocking"
+        # alert, with a different domain each time, whenever FTL was slow to
+        # answer (Discourse 86667 #229). Only an IPv4 address is an answer to
+        # an A query; anything else is either blocked or unanswered.
+        if [[ "$out" == *";;"* ]]; then unanswered=$(( unanswered + 1 )); continue; fi
+        ans="$(printf '%s\n' "$out" | tail -1)"
+        [[ "$ans" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || continue
+        [[ "$ans" == "0.0.0.0" ]] && continue
         [[ " $ours " == *" $ans "* ]] && continue
         routable=$(( routable + 1 ))
         last="$d resolves to $ans here"
@@ -185,6 +256,8 @@ blocking_canary() {
         printf 'broken:%s, and it is on this node own blocklist' "$last"
         return 1
     fi
+    # Nothing answered is not evidence of blocking either.
+    (( unanswered > 0 && unanswered == asked )) && { printf 'unknown'; return 0; }
     (( routable == 0 )) && { printf 'ok'; return 0; }
     printf 'unknown'
     return 0
@@ -235,6 +308,10 @@ ftl_to_json() {
 # and say when something was thrown away.
 sane_port() {
     local raw="$1" fallback="${2:-80}" digits
+    # Every caller captures this function's stdout as the port, and the logger
+    # writes to stdout -- so the warning has to go to stderr, or the one input
+    # this function exists to rescue ("8080  # the host port") comes back as a
+    # log line, a newline and then the port. (Found in alex-007's fork.)
     digits="${raw%%[!0-9]*}"
     if [[ -n "$digits" ]] && (( 10#$digits >= 1 && 10#$digits <= 65535 )); then
         [[ "$digits" != "$raw" ]] && command -v log_warn >/dev/null 2>&1 && \
@@ -436,17 +513,29 @@ notify() {
         po_ip="$(dig +short +timeout=2 +tries=1 api.pushover.net A 2>/dev/null | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | tail -1)"
         [[ -n "$po_ip" ]] && src="system"
     fi
-    if [[ -z "$po_ip" ]]; then
-        command -v log_warn >/dev/null 2>&1 && log_warn "event=notify_dns_failed host=api.pushover.net"
-        return 0
+    # No address from dig is not a reason to stay silent: dig may simply not be
+    # installed (the Docker sidecar shipped without it until 3.19.45, so every
+    # event notification there was dropped here while the panel's Test button,
+    # which calls curl directly, worked). Let curl resolve the name itself.
+    local -a _po_resolve=()
+    if [[ -n "$po_ip" ]]; then
+        _po_resolve=(--resolve "api.pushover.net:443:$po_ip")
+        command -v log_info >/dev/null 2>&1 && log_info "event=notify_sending dns_src=$src resolved=$po_ip"
+    else
+        command -v log_warn >/dev/null 2>&1 && log_warn "event=notify_dns_failed host=api.pushover.net action=\"sending anyway, curl resolves\""
     fi
-    command -v log_info >/dev/null 2>&1 && log_info "event=notify_sending dns_src=$src resolved=$po_ip"
-    curl -s --max-time 10 \
-        --resolve "api.pushover.net:443:$po_ip" \
+    local _po_resp _po_rc=0
+    _po_resp="$(curl -s --max-time 10 \
+        "${_po_resolve[@]}" \
         -X POST "https://api.pushover.net/1/messages.json" \
         -d "token=$PO_TOKEN" -d "user=$PO_USER" \
         -d "html=1" -d "title=$PO_TITLE" \
-        --data-urlencode "message=$*" >/dev/null 2>&1
+        --data-urlencode "message=$*" 2>/dev/null)" || _po_rc=$?
+    # A notification that did not go out used to leave no trace at all.
+    if (( _po_rc != 0 )) || [[ "$_po_resp" != *'"status":1'* ]]; then
+        command -v log_warn >/dev/null 2>&1 && log_warn "event=notify_failed curl_rc=$_po_rc reply=\"$(printf '%s' "$_po_resp" | tr -d '"\n' | cut -c1-120)\""
+    fi
+    return 0
 }
 
 platform_get_local_ip() {
@@ -507,14 +596,53 @@ platform_ftl_is_active() {
 # server changes state; systemd retains the CLI path. Keep this shared by the
 # daemon and dashboard so both can stand DHCP down.
 # Returns non-zero if pihole-FTL is unavailable so callers can report it.
+# The value the RUNNING pihole-FTL was started with for dhcp.active, when it is
+# forced through its environment (FTLCONF_dhcp_active). Prints true/false and
+# returns 0 if forced; returns 1 otherwise.
+#
+# A forced key cannot be changed, and from a Docker sidecar that failure is
+# invisible: the sidecar's own pihole-FTL process does not have the variable,
+# so "--config dhcp.active false" writes the file, prints "false", exits 0 and
+# reads back "false" -- while the server in the Pi-hole container, which does
+# have it, goes on answering DHCP. Reproduced on FTL v6.8: the port-67 listener
+# was still there 12s after a "successful" stand-down. Every node configured
+# that way serves DHCP for good, which is a LAN with several DHCP servers and
+# pihole-ha reporting one. The running process's environment is the only place
+# the truth is. A package or LXC install can read it (root, same namespace). A
+# Docker sidecar cannot -- another container's process is off limits without
+# CAP_SYS_PTRACE -- so there the Pi-hole container's own entrypoint wrapper
+# (pihole-ha-inject-docker.sh) drops the variable before FTL ever starts, and
+# this simply finds nothing.
+platform_dhcp_env_forced() {
+    local pid v
+    for pid in $(pgrep -x pihole-FTL 2>/dev/null); do
+        v="$( { tr '\0' '\n' < "/proc/$pid/environ"; } 2>/dev/null \
+             | sed -n 's/^[Ff][Tt][Ll][Cc][Oo][Nn][Ff]_[Dd][Hh][Cc][Pp]_[Aa][Cc][Tt][Ii][Vv][Ee]=//p' | head -1)"
+        [[ -n "$v" ]] || continue
+        v="${v,,}"
+        [[ "$v" == "true" || "$v" == "false" ]] || continue
+        printf '%s' "$v"
+        return 0
+    done
+    return 1
+}
+
 platform_get_dhcp() {
     command -v pihole-FTL >/dev/null 2>&1 || { echo "false"; return 1; }
+    # A forced value is what the server is doing, whatever the file says.
+    platform_dhcp_env_forced && { echo; return 0; }
     pihole-FTL --config dhcp.active 2>/dev/null || { echo "false"; return 1; }
 }
 
 platform_set_dhcp() {
-    local want="$1"
+    local want="$1" forced
     command -v pihole-FTL >/dev/null 2>&1 || return 1
+    if forced="$(platform_dhcp_env_forced)"; then
+        [[ "$forced" == "$want" ]] && return 0
+        command -v log_error >/dev/null 2>&1 && \
+            log_error "event=dhcp_env_forced want=$want forced=$forced reason=\"Pi-hole was started with FTLCONF_dhcp_active=$forced, so its DHCP server cannot be switched and pihole-ha cannot manage it — remove FTLCONF_dhcp_active from the Pi-hole container's environment and recreate the container\"" >&2
+        return 1
+    fi
     if [[ "$PIHOLE_HA_PLATFORM" == "docker" ]]; then
         local url="http://127.0.0.1:$(sane_port "${PIHOLE_WEB_PORT:-80}")/api" pw escaped reply sid rc
         pw="${PIHOLE_PASSWORD:-${PIHOLE_HA_API_PASSWORD:-}}"
@@ -565,7 +693,10 @@ platform_ftl_restart() {
         done
         [[ "$delivered" == "true" ]] || return 1
         sleep 2
-        # Still alive? Then the reload landed rather than killing it.
+        # Still alive? Then the reload landed rather than killing it. Checked
+        # against the processes that took the signal, not whichever pgrep listed
+        # first: a failure here is now remembered and retried by sync-pull, so a
+        # short-lived first entry must not read as a reload that never landed.
         for pid in "${signalled[@]}"; do
             kill -0 "$pid" 2>/dev/null && return 0
         done

@@ -23,8 +23,19 @@ _save_peer_pass() {   # $1 = node ip   $2 = password
     local _ip="$1" _pw="$2" _key
     [[ -z "$_ip" || -z "$_pw" ]] && return 0
     _key="PASS_${_ip//./_}"
-    install -o root -g root -m 0700 -d /etc/pihole-ha 2>/dev/null || mkdir -p /etc/pihole-ha
-    touch /etc/pihole-ha/auth.conf
+    # Create the directory, do not re-mode it. This used to be
+    # "install -m 0700 -d", which chmods an EXISTING directory too, and
+    # /etc/pihole-ha has to stay traversable by the user pihole-FTL runs as
+    # (pihole): the HA panel's ha-api.lp reads nodes.conf and sync.conf from
+    # here itself. Saving one peer password therefore broke Config Sync on that
+    # node -- verified on a live node, where the panel answered "no sync primary
+    # is configured on this node" at 0700 and recovered at 0755. The secret is
+    # protected by auth.conf's own 0600, not by the directory.
+    mkdir -p /etc/pihole-ha
+    touch /etc/pihole-ha/auth.conf /etc/pihole-ha/auth.conf.tmp
+    # The temp file holds the password in the clear for the moment before the
+    # rename, so it is locked down before anything is written into it.
+    chmod 600 /etc/pihole-ha/auth.conf.tmp 2>/dev/null || true
     grep -v "^${_key}=" /etc/pihole-ha/auth.conf > /etc/pihole-ha/auth.conf.tmp 2>/dev/null || true
     printf '%s=%s\n' "$_key" "$_pw" >> /etc/pihole-ha/auth.conf.tmp
     mv /etc/pihole-ha/auth.conf.tmp /etc/pihole-ha/auth.conf
@@ -187,6 +198,34 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 printf "  %b Running as root\\n" "${TICK}"
+
+# Inside the pihole-ha container there is nothing for this installer to do.
+#
+# "docker exec pihole-ha pihole-ha update" is the obvious thing to try on a
+# Docker node, and it ran the bare-metal update: copied the new scripts over the
+# ones the running daemon was started from, then died at /etc/systemd/system,
+# which a container does not have. The node kept running the old code under a
+# half-new file tree. The image is the unit of update there, and only the Docker
+# host can rebuild it -- so say that, before touching anything. The guard lives
+# here as well as in the CLI because the CLI already installed in every existing
+# container fetches THIS file and runs it.
+_in_container() { [[ -f "${1:-/.dockerenv}" && ! -d "${2:-/run/systemd/system}" ]]; }
+_container_help() {
+    printf "\\n  %b %bThis is the pihole-ha container: it is updated from the Docker host, not from inside.%b\\n" "${CROSS}" "${COL_RED}" "${COL_NC}"
+    printf "      Nothing was changed. On the host, in your pihole-ha-cluster checkout:\\n\\n"
+    printf "        git pull\\n"
+    printf "        cd docker\\n"
+    printf "        docker compose build pihole-ha\\n"
+    printf "        docker compose up -d pihole-ha\\n"
+    printf "        docker compose restart\\n"
+    printf "        docker compose up -d\\n\\n"
+    printf "      The restart takes Pi-hole with it: the HA page is copied into the Pi-hole\\n"
+    printf "      container only when that container starts.\\n"
+}
+if _in_container; then
+    _container_help
+    exit 1
+fi
 
 # --- 1b. Uninstall mode (install.sh --uninstall [-y]) ---
 if [[ "${1:-}" == "--uninstall" || "${1:-}" == "-u" ]]; then
@@ -361,7 +400,7 @@ if [[ "${1:-}" == "--update" ]]; then
         exit 1
     fi
     # scripts
-    for _s in pihole-ha pihole-ha-dash pihole-ha-sync pihole-ha-sync-pull pihole-ha-inject pihole-ha-debug pihole-ha-cluster-key pihole-ha-agent-status; do
+    for _s in pihole-ha pihole-ha-dash pihole-ha-sync pihole-ha-sync-pull pihole-ha-inject pihole-ha-debug pihole-ha-cluster-key pihole-ha-lease-sync pihole-ha-agent-status; do
         [[ -f "$_src/$_s" ]] && { cp "$_src/$_s" "/usr/local/bin/$_s"; chmod 755 "/usr/local/bin/$_s"; }
     done
     [[ -f "$_src/new-dhcp-device" ]] && { cp "$_src/new-dhcp-device" /usr/local/bin/new_dhcp_device; chmod 755 /usr/local/bin/new_dhcp_device; }
@@ -393,6 +432,17 @@ if [[ "${1:-}" == "--update" ]]; then
     # would keep tens of megabytes of tmpfs occupied forever after upgrading.
     mkdir -p /var/lib/pihole-ha && chmod 755 /var/lib/pihole-ha
     rm -f /run/pihole-ha/sync-payload.tar.gz /run/pihole-ha/sync-manifest.json 2>/dev/null || true
+    # Repair a config directory an older installer locked to 0700 when a peer
+    # password was saved ("install -d -m 0700" re-modes an existing directory).
+    # pihole-FTL runs as the pihole user and the panel's ha-api.lp reads
+    # nodes.conf and sync.conf from here itself, so those nodes answer "no sync
+    # primary is configured on this node" in Config Sync until this is undone --
+    # and updating is what they will reach for. Only the exact damaged state is
+    # touched, so a deliberately tightened 0750 root:pihole is left alone.
+    if [[ "$(stat -c '%a %U:%G' /etc/pihole-ha 2>/dev/null)" == "700 root:root" ]]; then
+        chmod 755 /etc/pihole-ha 2>/dev/null || true
+        printf "  %b Repaired /etc/pihole-ha (0700 -> 0755): the HA panel reads it as the pihole user\n" "${TICK}"
+    fi
     # re-inject the admin panel with the refreshed files
     [[ -x /usr/local/bin/pihole-ha-inject ]] && /usr/local/bin/pihole-ha-inject >/dev/null 2>&1 || true
     # restart the running services so the new code takes effect
@@ -627,6 +677,44 @@ for i in "${!discovered_nodes[@]}"; do
 done
 _add_node "$local_ip" "$_local_web_port"
 
+# Ask for one node's IP, re-asking instead of ending the install.
+#
+# A cluster needs at least two nodes, so node 2 is required -- but it was
+# prompted as "[skip]" and taking that offer exited the installer, as did a
+# single typo in an address. Node 3 is genuinely optional and still says skip.
+# Sets _NODE_IP. Returns 1 when an optional node is skipped; a required node
+# with no answer and no terminal left to ask again is fatal, as before.
+_prompt_node_ip() {
+    local n="$1" required="$2" default="$3" label
+    _NODE_IP=""
+    while :; do
+        label="skip"
+        [[ "$required" == "true" ]] && label="required"
+        [[ -n "$default" ]] && label="$default"
+        if ! read -erp "  Node $n IP [$label]: " _NODE_IP; then
+            _NODE_IP="$default"
+            if [[ -z "$_NODE_IP" ]]; then
+                [[ "$required" != "true" ]] && return 1
+                printf "\n  %b %bNode %s IP is required — a cluster needs at least two nodes%b\n" \
+                    "${CROSS}" "${COL_RED}" "$n" "${COL_NC}"
+                exit 1
+            fi
+        fi
+        _NODE_IP="${_NODE_IP:-$default}"
+        if [[ -z "$_NODE_IP" ]]; then
+            [[ "$required" != "true" ]] && return 1
+            printf "  %b %bNode %s IP is required — a cluster needs at least two nodes%b\n" \
+                "${CROSS}" "${COL_YELLOW}" "$n" "${COL_NC}"
+            continue
+        fi
+        if ! is_valid_ip "$_NODE_IP"; then
+            printf "  %b %bNot an IP address: %s%b\n" "${CROSS}" "${COL_YELLOW}" "$_NODE_IP" "${COL_NC}"
+            continue
+        fi
+        return 0
+    done
+}
+
 if [[ ${#all_nodes[@]} -gt 1 ]]; then
     # Show auto-filled list and confirm
     printf "\\n"
@@ -656,20 +744,10 @@ if [[ ${#all_nodes[@]} -gt 1 ]]; then
             [[ $n -eq 1 ]] && local_default="$local_ip"
             required="true"
             [[ $n -eq 3 ]] && required="false"
-            if [[ -n "$local_default" ]]; then
-                read -erp "  Node $n IP [$local_default]: " _ip
-                _ip="${_ip:-$local_default}"
-            else
-                read -erp "  Node $n IP [skip]: " _ip
-            fi
-            [[ -z "$_ip" ]] && { [[ "$required" == "true" ]] && { printf "  %b %bNode %s IP is required%b\\n" "${CROSS}" "${COL_RED}" "$n" "${COL_NC}"; exit 1; }; continue; }
-            if ! is_valid_ip "$_ip"; then
-                printf "  %b %bInvalid IP: %s%b\\n" "${CROSS}" "${COL_RED}" "$_ip" "${COL_NC}"
-                exit 1
-            fi
+            _prompt_node_ip "$n" "$required" "$local_default" || continue
             read -erp "  Node $n Pi-hole web port [80]: " _port
             _port="${_port:-80}"
-            _add_node "$_ip" "$_port"
+            _add_node "$_NODE_IP" "$_port"
         done
     fi
 else
@@ -680,15 +758,10 @@ else
     for n in 2 3; do
         required="true"
         [[ $n -eq 3 ]] && required="false"
-        read -erp "  Node $n IP [skip]: " _ip
-        [[ -z "$_ip" ]] && { [[ "$required" == "true" ]] && { printf "  %b %bNode 2 IP is required%b\\n" "${CROSS}" "${COL_RED}" "${COL_NC}"; exit 1; }; continue; }
-        if ! is_valid_ip "$_ip"; then
-            printf "  %b %bInvalid IP: %s%b\\n" "${CROSS}" "${COL_RED}" "$_ip" "${COL_NC}"
-            exit 1
-        fi
+        _prompt_node_ip "$n" "$required" "" || continue
         read -erp "  Node $n Pi-hole web port [80]: " _port
         _port="${_port:-80}"
-        _add_node "$_ip" "$_port"
+        _add_node "$_NODE_IP" "$_port"
     done
 fi
 
@@ -856,6 +929,7 @@ else
         if [[ -z "$vip" && "$_vip_defaulted" == "true" ]]; then
             vip_enabled="false"; vip=""
             printf "  %b No address given — continuing without a VIP\\n" "${INFO}"
+            printf "      You can add one later: Pi-hole admin > HA Cluster > Virtual IP.\\n"
         elif [[ -z "$vip" ]]; then
             printf "  %b %bVIP address is required when VIP is enabled%b\\n" "${CROSS}" "${COL_RED}" "${COL_NC}"
             exit 1
@@ -869,6 +943,7 @@ else
         vip_enabled="false"
         vip=""
         printf "  %b VIP disabled\\n" "${TICK}"
+        printf "      You can add one later: Pi-hole admin > HA Cluster > Virtual IP.\\n"
     fi
 fi
 
@@ -1044,10 +1119,12 @@ fi
 if [[ "$_dhcp_mode" != "dns" ]]; then
 if [[ "$vip_enabled" == "true" && -n "$vip" ]]; then
     printf "  %b Configuring DHCP options (DNS=%s)..." "${INFO}" "$vip"
+    # No dhcp-option=54: dnsmasq sends its own server identifier and would send
+    # this one too, giving clients that ask for option 54 two Server-IDs in one
+    # offer and a "wrong server-ID" NAK loop. See the note in pihole-ha.
     cat > /etc/dnsmasq.d/09-pihole-ha.conf <<DNSCONF
 # pihole-ha: DHCP options for clients
 dhcp-option=6,$vip
-dhcp-option=54,$vip
 DNSCONF
 else
     dns_list=""

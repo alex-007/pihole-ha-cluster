@@ -925,6 +925,219 @@ assert_contains "the failure handler receives the xhr"               "$_js" "sho
 assert_not_contains "the static fallback text drops the 8887 claim" \
     "$(cat "$SCRIPT_DIR/../ha.lp")" "Cannot reach the local HA service on port 8887"
 
+# ------------------------------------------------------------
+# ...and when the :8887 API is the thing that failed, say THAT, instead of
+# leaving the controls looking like they are still loading.
+#
+# ha-api proxies :8887 for every action except the status file, so one dead API
+# kills every control at once. Reported from a three-node cluster on v3.19.29:
+# the HA failover toggle and the VIP toggle did nothing at all, the DHCP master
+# override said "set-master failed", the sync toggles said "toggle failed", and
+# Cluster Members / Failover Priority sat on "Loading..." forever -- five
+# symptoms, one cause, and nothing on the page naming it.
+_lp="$(cat "$SCRIPT_DIR/../ha-api.lp")"
+
+# curl already knows which failure it was. Each of these is a different thing
+# for the operator to go and do, so each has to survive to the page.
+assert_contains "a refused connection names both deployments' causes" "$_lp" "cannot connect to the pihole-ha API on"
+assert_contains "and tells a Docker user what to fix"                 "$_lp" "network_mode: service:pihole"
+assert_contains "a timeout is reported as a timeout"                  "$_lp" "did not answer within"
+assert_contains "a missing curl names where FTL runs, not a container" "$_lp" "curl is not installed where pihole-FTL runs"
+assert_contains "an empty reply is not reported as a refusal"         "$_lp" "answered with nothing"
+assert_contains "and an unmapped curl exit carries its number"        "$_lp" "curl exit "
+
+# The reason is useless if the call sites throw it away: every proxied action
+# must pass it on. Verified against the real interpreter (Lua 5.5, pihole-FTL
+# lua) with a real curl: refused -> exit 7 message, PATH without curl -> 127
+# message, a served 200 -> the body alone with no sentinel left in it.
+_curl_sites="$(grep -c 'curl_local(' "$SCRIPT_DIR/../ha-api.lp")"
+_err_sites="$(grep -c 'content or err or' "$SCRIPT_DIR/../ha-api.lp")"
+assert_true "every proxied action carries the reason to the page" \
+    [ "$_err_sites" -ge 20 ]
+assert_eq "no action swallows it" "" \
+    "$(grep -n "mg.write(content or '" "$SCRIPT_DIR/../ha-api.lp")"
+assert_contains "the exit status is carried back in the stream"  "$_lp" "ha-exit:%s"
+assert_contains "and stripped off before the body is returned"   "$_lp" 'result:gsub("\n?%-%-ha%-exit:%d+%s*$", "")'
+assert_contains "the manifest fetch from the primary reports too" "$_lp" 'curl_fetch("http://" .. primary'
+
+# ------------------------------------------------------------
+# A failed spawn is not a missing curl.
+#
+# io.popen returns nil plus "<command>: <strerror>" when pihole-FTL cannot fork
+# or open a pipe. That reason was thrown away and every such failure was printed
+# as "the panel could not run curl inside the Pi-hole container" -- which three
+# bare-metal nodes on the forum then saw, flickering across the page, while curl
+# was installed and the API was answering normally. Verified against the real
+# interpreter (pihole-FTL lua, v6.7) by holding 1021 fds: io.popen returns nil,
+# the reason extracts as "No file descriptors available", and a retry once the
+# fds are free succeeds.
+assert_eq "no failure is reported as an unrunnable curl" "" \
+    "$(grep -n "could not run curl" "$SCRIPT_DIR/../ha-api.lp")"
+assert_contains "a refused spawn is named as one"        "$_lp" "could not start curl to reach the pihole-ha API"
+assert_contains "and does not blame the API for it"      "$_lp" "The API itself may be fine"
+assert_contains "the C library's reason is kept"         "$_lp" "local handle, perr = io.popen(cmd)"
+assert_contains "and reported"                           "$_lp" "json_error(spawn_reason(perr))"
+assert_contains "a momentary refusal is retried once"    "$_lp" "handle, perr = io.popen(cmd)"
+assert_eq "the curl retry is the only second spawn" "2" "$(sed -n '/^local function curl_fetch(/,/^end$/p' "$SCRIPT_DIR/../ha-api.lp" | grep -cE 'io\.popen\(')"
+# Both callers share the one spawn path, so a fix here cannot miss one.
+for _fn in curl_local curl_primary_manifest; do
+    _blk="$(sed -n "/^local function $_fn/,/^end/p" "$SCRIPT_DIR/../ha-api.lp")"
+    assert_contains "$_fn goes through the shared fetch" "$_blk" "curl_fetch("
+    assert_not_contains "$_fn does not spawn on its own" "$_blk" "io.popen"
+done
+
+# The command string carries the caller's session id, and these messages get
+# pasted into forum posts. Only a short, quote-free strerror tail is shown.
+_spawn="$(sed -n '/^local function spawn_errtext/,/^end/p' "$SCRIPT_DIR/../ha-api.lp")"
+assert_contains "only the reason after the last colon is taken" "$_spawn" 'err:match(":%s*([^:]+)%s*$")'
+assert_contains "a session id is never printed"                 "$_spawn" 'tail:find("sid=")'
+assert_contains "nor the URL it was in"                         "$_spawn" 'tail:find("http")'
+assert_contains "nor anything that could break out of the JSON" "$_spawn" '<>'
+assert_contains "and the length is bounded"                     "$_spawn" "#tail > 80"
+assert_contains "an unparseable reason degrades to no reason"    "$_spawn" "return nil"
+
+# ------------------------------------------------------------
+# The API is not always on this page's loopback.
+#
+# This page runs inside pihole-FTL; the API runs in the pihole-ha sidecar. With
+# the shipped compose (both on the host network) one loopback serves both -- but
+# a Pi-hole container on a bridge network has a loopback of its own with nothing
+# on it, so every control fails with "cannot connect" while curl on the host
+# answers fine. Reported from a three-node bridge-networked cluster that had
+# just upgraded, and reproduced in a bridge container: 127.0.0.1:8887 gives curl
+# exit 7 while the host's own LAN address serves the same request. What the two
+# always share is /run/pihole-ha, and the sidecar's status file there names an
+# address that does work. Verified in the live interpreter (pihole-FTL lua on a
+# node): loopback refused -> the body comes back from the node IP; both refused
+# -> the message below; loopback answering -> no second request at all.
+_cl="$(sed -n '/^local function curl_local/,/^end/p' "$SCRIPT_DIR/../ha-api.lp")"
+assert_contains "loopback is still tried first"                   "$_cl" 'curl_fetch("http://127.0.0.1:8887" .. endpoint'
+assert_contains "a working loopback returns before any fallback"  "$_cl" "if body then return body end"
+assert_contains "only a refused connection is retried elsewhere"  "$_cl" 'if code ~= "7" then return nil, err end'
+assert_contains "the second address comes from the status file"   "$_cl" "local host = node_api_host()"
+assert_contains "and nothing is retried without one"              "$_cl" "if not host then return nil, err end"
+assert_contains "the retry goes to this node's own API"           "$_cl" 'curl_fetch("http://" .. host .. ":8887" .. endpoint'
+# That gate can only fire if the exit status survives the fetch.
+assert_contains "the fetch hands its exit status back"            "$_lp" 'curl_reason(code or "?", where, timeout)), code'
+# Two refusals are not a namespace split, so the message must not send the
+# operator back to a compose file that is already right.
+_un="$(sed -n '/^local function unreachable_reason/,/^end/p' "$SCRIPT_DIR/../ha-api.lp")"
+assert_contains "both addresses are named when both refuse"       "$_un" '127.0.0.1:8887 or '
+assert_contains "a package install is told what to check"         "$_un" "systemctl status pihole-ha-dash"
+assert_contains "a Docker install too"                            "$_un" "sidecar container is running"
+assert_not_contains "and neither is blamed on the network mode"   "$_un" "network_mode"
+# The address lands in a shell'd curl URL, so the pattern has to be the guard.
+_nh="$(sed -n '/^local function node_api_host/,/^end/p' "$SCRIPT_DIR/../ha-api.lp")"
+assert_contains "the node address is read from the status file"   "$_nh" '/run/pihole-ha/status.json'
+assert_contains "and taken from this node's own entry, not a peer's" "$_nh" '"node"%s*:%s*{(.-)}'
+assert_contains "nothing but an IPv4 address is accepted"         "$_nh" '"(%d+%.%d+%.%d+%.%d+)"'
+assert_contains "and loopback there means no fallback at all"     "$_nh" 'ip == "127.0.0.1"'
+# Class guard: one place builds a loopback URL, so every proxied action gets the
+# fallback and none can grow its own.
+assert_eq "no action reaches loopback on its own" "1" \
+    "$(grep -c 'http://127' "$SCRIPT_DIR/../ha-api.lp")"
+
+# Every panel that reads its state from :8887 has to show the reason when that
+# read fails -- the five that were dead on G241's cluster, by name.
+for _v in sync:renderSync master:renderMaster prio:renderPriority vip:renderVip ha:renderHa; do
+    _var="${_v%%:*}Err"; _ren="${_v##*:}"
+    assert_eq "$_var is set on both failure paths" "2" \
+        "$(grep -cE "$_var = .*apiReason" "$SCRIPT_DIR/../ha.js")"
+    # The renderer's early return is what used to leave "Loading..." in place.
+    _block="$(sed -n "/function $_ren()/,/^    }/p" "$SCRIPT_DIR/../ha.js")"
+    assert_contains "$_ren shows the reason instead of a pending read" \
+        "$_block" "showPanelError"
+done
+
+# A toggle that cannot act must not look like one that did nothing.
+assert_contains "the VIP toggle reports why it failed"      "$_js" 'showPanelError($("#vip-result"), apiReason(data))'
+assert_contains "the HA toggle reports why it failed"       "$_js" 'showPanelError($("#ha-result"), apiReason(data))'
+assert_contains "and both have somewhere to report it"      "$(cat "$SCRIPT_DIR/../ha.lp")" 'id="vip-result"'
+assert_contains "the HA panel too"                          "$(cat "$SCRIPT_DIR/../ha.lp")" 'id="ha-result"'
+# The reason is attacker-adjacent text from a config file; it goes through the
+# escaper like everything else the panel prints.
+assert_contains "the reason is HTML-escaped"                "$_js" "escapeHtml(reason"
+# These spans also hold the result of a click ("Saved", "Sync started"), so a
+# poll clears only its own message and leaves that alone.
+assert_contains "a recovered panel clears only its own error" "$_js" 'clearPanelError($("#master-result"))'
+assert_contains "and a click result is not eaten by a poll"   "$_js" '$el.find(".ha-api-error").remove()'
+
+# Timestamps. The clock follows the viewer's locale, with a per-browser
+# override: a browser reports a region, not a clock preference -- an en-US
+# locale prints "3:50:16 PM" however the desktop clock is set, and Chrome does
+# not read the OS 12/24-hour switch -- so the locale alone gives a viewer who
+# wants 24-hour on a failover page no way to ask for it. Asked for on the forum.
+_fmt="$(sed -n '/function fmtTime/,/^    }/p' "$SCRIPT_DIR/../ha.js")"
+assert_contains "the clock follows the locale by default"   "$_fmt" "return d.toLocaleString();"
+assert_contains "24-hour can be pinned"                     "$_fmt" 'pref === "24") return d.toLocaleString(undefined, { hour12: false })'
+assert_contains "12-hour can be pinned"                     "$_fmt" 'pref === "12") return d.toLocaleString(undefined, { hour12: true })'
+assert_contains "and every timestamp reads the choice"      "$_fmt" "clockPref()"
+assert_contains "the choice survives a reload"              "$_js" "localStorage.setItem(CLOCK_KEY"
+# localStorage throws in a private window and can be blocked outright; a clock
+# that disappears there would be a worse bug than the one being fixed.
+_pref="$(sed -n '/function clockPref/,/^    }/p' "$SCRIPT_DIR/../ha.js")"
+assert_contains "blocked storage falls back to the locale"  "$_pref" 'return "auto";'
+assert_contains "a read is guarded"                         "$_pref" "catch (e)"
+assert_contains "and only the two pins are honored"         "$_pref" 'if (v === "12" || v === "24") return v;'
+assert_contains "a blocked write is not fatal either"       "$(sed -n '/function setClockPref/,/^    }/p' "$SCRIPT_DIR/../ha.js")" "catch (e)"
+# A preference with nothing to set it with is not a preference.
+_lp_clock="$(cat "$SCRIPT_DIR/../ha.lp")"
+assert_contains "the panel offers the control"              "$_lp_clock" 'id="ha-clock-fmt"'
+for _o in auto 24 12; do
+    assert_contains "clock option $_o is offered"           "$_lp_clock" "<option value=\"$_o\">"
+done
+assert_contains "the control opens on the current choice"   "$_js" '$("#ha-clock-fmt").val(clockPref())'
+# Status redraws every 5s and sync every 15s; waiting that long to see the
+# format change looks like the control did nothing.
+_clock_ch="$(sed -n '/on("change", "#ha-clock-fmt"/,/^    });/p' "$SCRIPT_DIR/../ha.js")"
+assert_contains "a change is stored"                        "$_clock_ch" "setClockPref("
+assert_contains "and redraws the status clock at once"      "$_clock_ch" "pollStatus();"
+assert_contains "and the sync timestamps with it"           "$_clock_ch" "renderSync();"
+
+echo
+echo "=== The DHCP options we advertise must be ones dnsmasq will honour ==="
+# ------------------------------------------------------------
+# dhcp-option=54 (server identifier) must never be written.
+#
+# dnsmasq always sends its own server identifier, built from the address the
+# DHCP context came from, and sends a configured one *as well* whenever the
+# client asks for option 54 in its parameter request list. The client then gets
+# two Server-IDs in one DHCPOFFER; one that takes the second (the VIP) echoes it
+# in its DHCPREQUEST and dnsmasq answers "wrong server-ID" -- the VIP is not
+# context->local, the escape hatch that would accept any local interface address
+# needs tftp_ok (TFTP is off), and Pi-hole sets dhcp-authoritative, so the
+# client is NAKed rather than ignored and loops. GitHub #10, reported for
+# PlayStation consoles, which ask for option 54.
+#
+# Measured against a live DHCP master before the fix: a DISCOVER whose request
+# list included 54 was answered with Server-IDs [node, VIP]; without it, [node].
+assert_eq "no writer advertises a server identifier" "" \
+    "$(grep -hnE '^[^#]*dhcp-option=54' "$SCRIPT_DIR/../pihole-ha" "$SCRIPT_DIR/../install.sh")"
+assert_contains "the installer still advertises the VIP as DNS" \
+    "$(cat "$SCRIPT_DIR/../install.sh")" 'dhcp-option=6,$vip'
+
+eval "$(extract_fn "$HA_SRC" build_dns_option)"
+VIP_ENABLED="true"; VIP="10.0.0.9"; NODES=(10.0.0.1 10.0.0.2)
+assert_eq "VIP mode advertises the VIP as DNS and nothing else" \
+    "dhcp-option=6,10.0.0.9" "$(build_dns_option)"
+VIP_ENABLED="false"
+assert_eq "without a VIP every node is advertised as DNS" \
+    "dhcp-option=6,10.0.0.1,10.0.0.2" "$(build_dns_option)"
+# A VIP that is configured but blank must not produce "dhcp-option=6," either.
+VIP_ENABLED="true"; VIP=""
+assert_eq "a blank VIP falls back to the node list" \
+    "dhcp-option=6,10.0.0.1,10.0.0.2" "$(build_dns_option)"
+
+# Every existing install carries the bad line in its drop-in. The daemon has to
+# notice the file no longer matches what it wants and rewrite it, or the fix
+# never reaches anyone who upgrades.
+_dns_opt_fn="$(extract_fn "$HA_SRC" ensure_dns_option)"
+assert_contains "a stale drop-in is rewritten on upgrade" "$_dns_opt_fn" '"$(cat "$DNSMASQ_HA")" == "$full"'
+assert_contains "and FTL is restarted so clients see it"  "$_dns_opt_fn" "platform_ftl_restart"
+assert_contains "but not on a DNS-only node"              "$_dns_opt_fn" '[[ "$DHCP_HA" != "true" ]] && return 0'
+unset -f build_dns_option
+unset VIP_ENABLED VIP NODES
+
 echo
 echo "=== A peer we cannot authenticate to must say so ==="
 # ------------------------------------------------------------
@@ -1041,6 +1254,24 @@ assert_not_contains "the dashboard does not assume port 80 for a peer login" \
     "$_dash_src" 'http://$ip/api/auth'
 assert_contains "the dashboard uses the peer's recorded port" \
     "$_dash_src" '${_NODE_PORTS[$ip]:-80}/api/auth'
+
+# ============================================================
+# The container supervisor must not swallow the sync's output
+# ------------------------------------------------------------
+# On Docker the build and the pull were started with their output sent to
+# /dev/null, so build_start, build_complete, "skip reason=no changes" and
+# every error vanished. A user reported a change that never reached his
+# standby and had nothing in the container log to show for it — and neither
+# did I (Discourse 86667 #191). systemd users have had these lines all along.
+_sup="$(cat "$SCRIPT_DIR/../docker/docker-entrypoint.sh")"
+assert_not_contains "the build's output is not discarded" "$_sup" 'pihole-ha-sync &>/dev/null'
+assert_not_contains "nor the pull's"                      "$_sup" 'pihole-ha-sync-pull &>/dev/null'
+assert_contains "the build still runs in the background"  "$_sup" '/usr/local/bin/pihole-ha-sync &'
+assert_contains "and so does the pull"                    "$_sup" '/usr/local/bin/pihole-ha-sync-pull &'
+# A comment edit really does move the publisher's change hash — verified on a
+# live node — so detection was never the problem here; the silence was.
+assert_contains "the change hash covers the whole gravity database" \
+    "$(extract_fn "$SCRIPT_DIR/../pihole-ha-sync" current_hash)" "md5sum /etc/pihole/gravity.db"
 
 # ============================================================
 # Telling FTL to reload has to actually reach it
@@ -1175,15 +1406,22 @@ assert_eq "without dig we do not block the handover" "SERVING" "$(_answers_probe
 _port_probe() { bash -c '
     source "'"$SCRIPT_DIR"'/../pihole-ha-platform"
     log_warn() { echo "WARN $*"; }
-    sane_port "$1" "${2:-80}"' _ "$1" "${2:-}" 2>&1; }
-assert_contains "a plain port is used as-is"      "$(_port_probe 8080)" "8080"
-assert_not_contains "and says nothing about it"   "$(_port_probe 8080)" "WARN"
-assert_contains "a trailing comment is trimmed"   "$(_port_probe '80   # the host port')" "80"
-assert_contains "and the trimming is reported"    "$(_port_probe '80   # the host port')" "event=port_trimmed"
-assert_contains "something that is not a port falls back" "$(_port_probe 'notaport')" "80"
-assert_contains "and is reported"                 "$(_port_probe 'notaport')" "event=port_invalid"
-assert_contains "so does a number out of range"   "$(_port_probe 99999)" "event=port_invalid"
-assert_contains "an empty value falls back too"   "$(_port_probe '')" "80"
+    sane_port "$1" "${2:-80}"' _ "$1" "${2:-}"; }
+# What the caller captures (stdout) and what is logged (stderr) are asserted
+# separately, and the value by equality. These used to be "contains" checks on
+# the two mixed together, which is how a port that came back as a log line, a
+# newline and then the number passed every one of them.
+_port_warn() { _port_probe "$@" 2>&1 >/dev/null; }
+_port_val()  { _port_probe "$@" 2>/dev/null; }
+assert_eq "a plain port is used as-is"            "8080" "$(_port_val 8080)"
+assert_eq "and says nothing about it"             ""     "$(_port_warn 8080)"
+assert_eq "a trailing comment is trimmed"         "80"   "$(_port_val '80   # the host port')"
+assert_contains "and the trimming is reported"    "$(_port_warn '80   # the host port')" "event=port_trimmed"
+assert_eq "something that is not a port falls back" "80" "$(_port_val 'notaport')"
+assert_contains "and is reported"                 "$(_port_warn 'notaport')" "event=port_invalid"
+assert_eq "so does a number out of range"         "80"   "$(_port_val 99999)"
+assert_contains "which is reported too"           "$(_port_warn 99999)" "event=port_invalid"
+assert_eq "an empty value falls back too"         "80"   "$(_port_val '')"
 # Every place a port is taken has to go through it, or the next one leaks.
 _ha_ports="$(cat "$SCRIPT_DIR/../pihole-ha")"
 assert_not_contains "the node list parse does not take a port raw" \
@@ -2154,6 +2392,11 @@ _canary_probe() {   # $1 blocking.active, $2 domains (space separated), $3.. ans
             for d in $P_DOMAINS; do
                 if [[ "$d" == "$want" ]]; then
                     local a; a="$(printf "%s\n" $P_ANSWERS | sed -n "${i}p")"
+                    # dig +short reports a timeout on stdout, exit 9.
+                    if [[ "$a" == "TIMEOUT" ]]; then
+                        printf ";; communications error to 127.0.0.1#53: timed out\n;; no servers could be reached\n"
+                        return 9
+                    fi
                     [[ "$a" == "NONE" ]] || printf "%s\n" "$a"
                     return 0
                 fi
@@ -2177,6 +2420,16 @@ assert_eq "empty answers read as blocking"       "ok" \
 # One resolving domain is an allowlist entry as easily as a fault: say nothing.
 assert_eq "a single resolving domain is inconclusive" "unknown" \
     "$(_canary_probe true "a.test b.test c.test" 93.184.1.1 NONE NONE)"
+# sounds2k, Discourse 86667 #229: "resolves to ;; no servers could be reached",
+# a different domain each time. dig's own failure text was read as an address.
+assert_eq "timeouts are not addresses" "unknown" \
+    "$(_canary_probe true "a.test b.test c.test" TIMEOUT TIMEOUT TIMEOUT)"
+assert_eq "two timeouts and a block is still not a fault" "ok" \
+    "$(_canary_probe true "a.test b.test c.test" TIMEOUT TIMEOUT 0.0.0.0)"
+assert_contains "a real fault is still found next to a timeout" \
+    "$(_canary_probe true "a.test b.test c.test" 93.184.1.1 TIMEOUT 104.18.2.2)" "resolves to 104.18.2.2"
+assert_eq "an IPv6 or CNAME-only answer is not read as resolving" "ok" \
+    "$(_canary_probe true "a.test b.test c.test" :: cdn.example. 0.0.0.0)"
 assert_eq "IP mode answers with our own address read as blocking" "ok" \
     "$(_canary_probe true "a.test b.test c.test" 127.0.0.1 127.0.0.1 NONE)"
 # Nothing to sample has two causes and they are not the same fault. No mappings
@@ -3151,6 +3404,129 @@ assert_contains "the copy is flushed before the rename"               "$_pullsrc
 assert_contains "a failed rename is caught"                           "$_pullsrc2" "could not replace gravity.db"
 assert_contains "and any of those failures mark the run failed"       "$_pullsrc2" "APPLY_FAILED=true"
 
+# ============================================================
+echo
+echo "=== gravity.db ownership: the sidecar cannot name the pihole user ==="
+
+# `chown pihole:pihole` in the sidecar fails -- Alpine has no pihole user -- and
+# the failure was swallowed by `|| true`, so the swap promoted a root-owned
+# gravity.db that FTL could not open. Reproduced against a live
+# pihole/pihole:latest container: "gravityDB_open() - SQL error: unable to open
+# database file", then "Cannot read gravity database at /etc/pihole/gravity.db -
+# file does not exist or is not readable" every second, /api/groups returning
+# database_error, and the web UI showing negative counts in Group management --
+# while the pull logged component=gravity status=ok.
+
+# The class, not the one call site: nothing in the shipped scripts may chown by
+# name, because the name does not exist where half of them run.
+_namechown="$(grep -hnE '^[^#]*chown +[A-Za-z]' \
+    "$SCRIPT_DIR/../pihole-ha-sync-pull" \
+    "$SCRIPT_DIR/../pihole-ha-sync" \
+    "$SCRIPT_DIR/../pihole-ha-platform" \
+    "$SCRIPT_DIR/../pihole-ha" \
+    "$SCRIPT_DIR/../pihole-ha-dash" \
+    "$SCRIPT_DIR/../new-dhcp-device" \
+    "$SCRIPT_DIR/../docker/docker-entrypoint.sh" 2>/dev/null)"
+assert_eq "nothing chowns by user name" "" "$_namechown"
+
+# notify.conf has the same problem for the same reason: it is created root-owned
+# and 0640, and the DHCP hook that reads it runs as FTL's user, so a root:root
+# file reads as zero settings and notifications stop without a word.
+assert_eq "every notify.conf owner is set through the one helper" "3" \
+    "$(grep -c 'platform_chown_notify_conf "\$_NOTIFY_CONF"' "$SCRIPT_DIR/../pihole-ha-dash")"
+assert_contains "the pull sets it the same way" "$_pullsrc2" \
+    "platform_chown_notify_conf /etc/pihole-ha/notify.conf"
+
+# platform_pihole_owner, against scripted stat answers: no root needed, and
+# every branch is reachable (the real files on a dev box are all one owner).
+_FAKE_TOML="1000:1000"; _FAKE_GRAV="1000:1000"; _FAKE_DIR="1000:1000"
+stat() {
+    local v
+    case "${3:-}" in
+        */pihole.toml) v="$_FAKE_TOML" ;;
+        */gravity.db)  v="$_FAKE_GRAV" ;;
+        /etc/pihole)   v="$_FAKE_DIR"  ;;
+        *) return 1 ;;
+    esac
+    [[ "$v" == "MISSING" ]] && return 1
+    printf '%s' "$v"
+}
+
+_FAKE_TOML="1000:1000"; _FAKE_GRAV="0:0"; _FAKE_DIR="1000:1000"
+assert_eq "the owner comes from pihole.toml, which FTL writes itself" \
+    "1000:1000" "$(platform_pihole_owner)"
+
+# This case IS a node broken by the old bug: gravity.db root-owned, everything
+# else intact. Taking the owner from the file we are replacing would copy the
+# fault forward and leave blocking off for good.
+_FAKE_TOML="MISSING"; _FAKE_GRAV="0:0"; _FAKE_DIR="998:1002"
+assert_eq "a root-owned gravity.db never decides the owner" \
+    "998:1002" "$(platform_pihole_owner)"
+
+# A package install and a container disagree about the uid (998 vs 1000), and a
+# container started with PIHOLE_UID set agrees with neither -- so the answer is
+# read off the node, never assumed.
+_FAKE_TOML="998:1002"; _FAKE_GRAV="998:1002"; _FAKE_DIR="998:1002"
+assert_eq "a package install's uid is honoured too" \
+    "998:1002" "$(platform_pihole_owner)"
+
+# Some builds really do run FTL as root. Refusing root would break their sync
+# for no reason, so root is the last resort rather than a rejected answer.
+_FAKE_TOML="0:0"; _FAKE_GRAV="0:0"; _FAKE_DIR="0:0"
+assert_eq "an FTL that genuinely runs as root still gets an answer" \
+    "0:0" "$(platform_pihole_owner)"
+
+# Names are what broke this. If stat ever answers with one, it is not an owner.
+_FAKE_TOML="pihole:pihole"; _FAKE_GRAV="MISSING"; _FAKE_DIR="1000:1000"
+assert_eq "a non-numeric answer is not mistaken for an owner" \
+    "1000:1000" "$(platform_pihole_owner)"
+
+_FAKE_TOML="MISSING"; _FAKE_GRAV="MISSING"; _FAKE_DIR="MISSING"
+assert_false "no Pi-hole config at all: no answer, so the caller refuses" \
+    platform_pihole_owner
+
+# platform_chown_checked: a chown that did nothing must not read as success.
+_chownlog="$(mktemp)"
+chown() { printf '%s\n' "$*" >> "$_chownlog"; return "${_FAKE_CHOWN_RC:-0}"; }
+_FAKE_AFTER="1000:1000"
+stat() { printf '%s' "$_FAKE_AFTER"; }
+
+: > "$_chownlog"
+assert_false "a name is refused before chown is even called" \
+    platform_chown_checked "pihole:pihole" /tmp/x
+assert_eq "and chown is not called with it" "" "$(cat "$_chownlog")"
+
+: > "$_chownlog"
+_FAKE_CHOWN_RC=0; _FAKE_AFTER="0:0"
+assert_false "a chown that silently changed nothing fails" \
+    platform_chown_checked "1000:1000" /tmp/x
+
+_FAKE_CHOWN_RC=1; _FAKE_AFTER="1000:1000"
+assert_false "a chown that errors fails" \
+    platform_chown_checked "1000:1000" /tmp/x
+
+_FAKE_CHOWN_RC=0; _FAKE_AFTER="1000:1000"
+assert_true "a chown that took effect passes" \
+    platform_chown_checked "1000:1000" /tmp/x
+
+unset -f stat chown
+unset _FAKE_CHOWN_RC _FAKE_AFTER _FAKE_TOML _FAKE_GRAV _FAKE_DIR
+rm -f "$_chownlog"
+
+# The install side: a blocklist FTL cannot read is worse than yesterday's.
+assert_contains "the install resolves the owner numerically"        "$_pullsrc2" '_g_own="$(platform_pihole_owner)"'
+assert_contains "and checks the chown instead of ignoring it"       "$_pullsrc2" 'platform_chown_checked "$_g_own" /etc/pihole/gravity.db.tmp'
+assert_contains "the mode of the file being replaced is preserved"  "$_pullsrc2" "_g_mode=\"\$(stat -c '%a' /etc/pihole/gravity.db 2>/dev/null)\""
+assert_contains "an unreadable blocklist is refused, not installed" "$_pullsrc2" "could not give the new blocklist the ownership FTL needs"
+
+# A node already broken this way would wait for the next blocklist change --
+# which may never come -- so the pull repairs it on sight.
+_repairsrc="$(awk '/^# Repair a gravity.db that an earlier version/,/^# Check if gravity.db changed/' "$SCRIPT_DIR/../pihole-ha-sync-pull")"
+assert_contains "a root-owned gravity.db is repaired on the next pull" "$_repairsrc" "event=repair component=gravity status=ok"
+assert_contains "the repair is checked too"                           "$_repairsrc" 'platform_chown_checked "$_own_want" /etc/pihole/gravity.db'
+assert_contains "and FTL is told to reopen it"                        "$_repairsrc" "platform_ftl_restart"
+assert_contains "a repair that cannot be made is reported"            "$_repairsrc" "event=repair component=gravity status=failed"
+
 # Adlist INSERTs ran before the wholesale gravity swap: discarded, and they
 # dirtied the DB before OLD_MD5, forcing a full copy + FTL restart every cycle.
 assert_contains "adlists are skipped when gravity is being replaced" "$_pullsrc2" \
@@ -3210,6 +3586,640 @@ _vip_addr="${_vip_addr%%--- 11. Summary*}"
 assert_contains "a defaulted yes with no address carries on" \
     "$_vip_addr" 'continuing without a VIP'
 assert_contains "an explicit yes with no address still stops" "$_vip_addr" 'exit 1'
+
+# ============================================================
+echo
+echo "=== The panel asks pihole-FTL for one process at a time ==="
+# ------------------------------------------------------------
+# ha-api.lp reaches the :8887 API by spawning curl, and pihole-FTL cannot spawn
+# reliably from two of its web threads at once. Measured on a live node with a
+# Lua page whose only work was io.popen("echo ok"): 500 requests one after
+# another -> 0 failures; two at a time -> failures start; six at a time (what
+# this page used to do on every tick) -> about one request in fifty comes back
+# "Bad file descriptor", and four attempts in a row still leave a residue. Two
+# reporters saw that text across their panels. The page cannot fix FTL, so it
+# stops creating the condition: one request in flight at a time, and none at
+# all from a hidden tab. Verified in a browser against a live node: 35 requests
+# over 30s with a peak concurrency of 1, zero errors on the page; hidden for
+# 16s -> 0 requests; shown again -> a full refresh.
+_js="$(cat "$SCRIPT_DIR/../ha.js")"
+assert_eq "no call site talks to the API directly" "0" \
+    "$(grep -c '\$\.ajax({' "$SCRIPT_DIR/../ha.js")"
+assert_eq "every one of them goes through the queue" "26" \
+    "$(grep -c 'haAjax({' "$SCRIPT_DIR/../ha.js")"
+assert_eq "and the queue is the only thing that calls jQuery" "1" \
+    "$(grep -c '\$\.ajax(' "$SCRIPT_DIR/../ha.js")"
+_pump="$(sed -n '/function apiPump()/,/^    }/p' "$SCRIPT_DIR/../ha.js")"
+assert_contains "a second request waits for the first"   "$_pump" "if (apiBusy || !apiQueue.length) return;"
+assert_contains "the queue moves on when one finishes"   "$_pump" "apiBusy = false; apiPump();"
+assert_contains "a failed request releases it too"       "$_pump" ".always("
+assert_contains "the caller still gets its own answer"   "$_pump" "job.d.resolveWith(this, arguments)"
+assert_contains "and its own failure"                    "$_pump" "job.d.rejectWith(this, arguments)"
+_haj="$(sed -n '/function haAjax(opts)/,/^    }/p' "$SCRIPT_DIR/../ha.js")"
+assert_contains "a poll already queued is not queued twice" "$_haj" "return apiQueue[i].d.promise();"
+assert_contains "and the caller that was folded in is answered" "$_haj" "isReadAction(opts.url)"
+# A request with no timeout would hold the queue shut for good.
+assert_contains "every queued request has a deadline"    "$_haj" "opts.timeout = 15000"
+# Only reads may be folded together; two clicks on a control are two clicks.
+assert_contains "the read list is closed and explicit"   "$_js" 'var READ_ACTIONS = ["status", "version", "sync-config", "sync-manifest",'
+for _w in ha-toggle vip-toggle set-master set-priority sync-now toggle promote join leave notify-save notify-test set-auth set-interval; do
+    assert_not_contains "$_w is never coalesced" "$(sed -n '/var READ_ACTIONS/,/];/p' "$SCRIPT_DIR/../ha.js")" "\"$_w\""
+done
+# Polling from a hidden tab is indistinguishable from a second admin's.
+assert_eq "every poll is gated on the tab being visible" "8" \
+    "$(grep -c 'setInterval(whenVisible(' "$SCRIPT_DIR/../ha.js")"
+assert_eq "none kept polling unconditionally" "" \
+    "$(grep -nE 'setInterval\(poll[A-Za-z]+,' "$SCRIPT_DIR/../ha.js")"
+assert_contains "a tab coming back refreshes at once"    "$_js" '$(document).on("visibilitychange", function () {'
+assert_contains "a browser without the flag keeps polling" "$_js" "document.hidden !== true"
+
+# ============================================================
+echo
+echo "=== A cluster needs two nodes, so the installer asks for two ==="
+# ------------------------------------------------------------
+# Node 2 was prompted as "[skip]" and taking that offer ran exit 1 -- the one
+# thing the label promised was safe. A typo in an address did the same. Node 3
+# is genuinely optional. Reported on the forum as a nit; it is the second
+# question of a first install, so it is worth getting right.
+_ins="$(cat "$SCRIPT_DIR/../install.sh")"
+assert_contains "a required node says so in the prompt"  "$_ins" 'label="required"'
+assert_contains "an optional one still offers skip"      "$_ins" 'label="skip"'
+assert_contains "and a known address is still the default" "$_ins" 'label="$default"'
+assert_eq "no node prompt offers to skip a required one" "" \
+    "$(grep -n 'IP \[skip\]' "$SCRIPT_DIR/../install.sh")"
+assert_eq "both entry paths ask the same way" "2" \
+    "$(grep -c '_prompt_node_ip "$n"' "$SCRIPT_DIR/../install.sh")"
+
+# The behaviour, against the real function: a typo must not end the install.
+CROSS="x" COL_RED="" COL_YELLOW="" COL_NC=""
+eval "$(extract_fn "$SCRIPT_DIR/../install.sh" _prompt_node_ip)"
+_NODE_IP=""
+# The function runs in the pipeline's own subshell, so what it set is printed
+# from in there; its exit status is read from outside it.
+_out="$(printf '\nnot-an-ip\n10.0.0.2\n' | { _prompt_node_ip 2 true "" >/dev/null; printf '%s' "$_NODE_IP"; })"
+assert_eq "an empty answer and a typo both re-ask" "10.0.0.2" "$_out"
+_out="$(printf '\n' | { _prompt_node_ip 3 false "" >/dev/null; printf 'rc=%s' "$?"; })"
+assert_eq "a third node can still be skipped" "rc=1" "$_out"
+_out="$(printf '\n' | { _prompt_node_ip 1 true "10.0.0.1" >/dev/null; printf '%s' "$_NODE_IP"; })"
+assert_eq "a defaulted node takes the default on Enter" "10.0.0.1" "$_out"
+# No terminal left to re-ask with: fatal for a required node, as it always was.
+_out="$( { printf '' | _prompt_node_ip 2 true "" >/dev/null 2>&1; printf 'rc=%s' "$?"; } )"
+assert_eq "a piped install with no answer still stops" "rc=1" "$_out"
+
+# ============================================================
+echo
+echo "=== Saving a peer password must not lock the panel out ==="
+# ------------------------------------------------------------
+# "install -d -m 0700" sets the mode on an EXISTING directory too, so the first
+# peer password saved during an install turned /etc/pihole-ha into 0700
+# root:root. pihole-FTL runs as the pihole user and ha-api.lp reads nodes.conf
+# and sync.conf from that directory itself, so Config Sync on that node started
+# answering "no sync primary is configured on this node" and never recovered.
+# Verified on a live node: 0700 -> that error, 0755 -> the manifest. The secret
+# is protected by auth.conf's own 0600, not by the directory it sits in.
+_ins="$(cat "$SCRIPT_DIR/../install.sh")"
+assert_eq "nothing re-modes the config directory" "" \
+    "$(grep -nE 'install .*-d .*/etc/pihole-ha' "$SCRIPT_DIR/../install.sh" "$SCRIPT_DIR/../pihole-ha-dash" "$SCRIPT_DIR/../pihole-ha")"
+# One chmod of the directory exists, and it is the repair below, which only
+# ever loosens the one state an older installer left behind.
+_dirmodes="$(grep -hoE 'chmod [0-7]+ /etc/pihole-ha( |$)' "$SCRIPT_DIR/../install.sh" "$SCRIPT_DIR/../pihole-ha-dash" "$SCRIPT_DIR/../pihole-ha" | sed 's/ *$//' | sort -u)"
+assert_eq "the only mode it is ever given is the shipped one" "chmod 755 /etc/pihole-ha" "$_dirmodes"
+assert_contains "the installer only creates it"   "$_ins" "mkdir -p /etc/pihole-ha"
+# The stored secret, and the temp file it is built in on the way there.
+assert_contains "auth.conf ends up owner-only"    "$_ins" "chmod 600 /etc/pihole-ha/auth.conf 2>/dev/null"
+assert_contains "the temp file is locked first"   "$_ins" "chmod 600 /etc/pihole-ha/auth.conf.tmp"
+assert_eq "both of the dash's save paths do the same" "2" \
+    "$(grep -c 'chmod 600 "$_AUTH_CONF.tmp"' "$SCRIPT_DIR/../pihole-ha-dash")"
+# A password is read on this node and sent to that node's own Pi-hole. It is
+# never echoed back out of an endpoint.
+assert_eq "no endpoint prints a stored password" "" \
+    "$(grep -nE '(echo|printf).*\$\{?PASS_' "$SCRIPT_DIR/../pihole-ha-dash")"
+
+# A node already in that state will not fix itself by being updated unless the
+# update says so, and updating is exactly what it will be asked to do.
+_upd="${_ins#*--update}"
+_upd="${_upd%%--- 2. Check Pi-hole installed*}"
+assert_contains "an update repairs a directory locked to 0700" "$_upd" "chmod 755 /etc/pihole-ha"
+assert_contains "and only that exact state"                    "$_upd" '"700 root:root"'
+assert_contains "and says it did"                              "$_upd" "Repaired /etc/pihole-ha"
+
+# ============================================================
+echo
+echo "=== Curling the dash port says what the dash is ==="
+# ------------------------------------------------------------
+# The port serves JSON only -- the UI is Pi-hole's admin tab -- but a bare
+# curl at it answered "Not Found", which reads as a broken service. Reported
+# by someone checking whether the sidecar was alive, and the Docker notes
+# called that URL a dashboard.
+_dash="$(cat "$SCRIPT_DIR/../pihole-ha-dash")"
+assert_contains "the root answers instead of 404ing"  "$_dash" '        /|/api)'
+assert_contains "it names the service"                "$_dash" '"service":"pihole-ha-dash"'
+assert_contains "and its version"                     "$_dash" '"version":"%s"'
+assert_contains "it points at the real UI"            "$_dash" '"ui":"Pi-hole admin > HA"'
+assert_contains "and lists where the data is"         "$_dash" '"/api/status"'
+assert_contains "an unknown path is still a 404"      "$_dash" '404 Not Found" "text/plain"; echo "Not Found"'
+assert_not_contains "the docs no longer promise a dashboard there" \
+    "$(cat "$SCRIPT_DIR/../docker/README.md")" '**Dashboard:** `http://<node-ip>:8887/`'
+
+# ============================================================
+echo
+echo "=== Found in the forks: a port that swallows its own warning ==="
+# ------------------------------------------------------------
+# sane_port exists to rescue a port with junk after it ("8080  # the host port"
+# from a .env file). Every caller captures its stdout, and the logger wrote to
+# stdout too, so that exact input came back as a log line, a newline and then
+# the port. The value and the warning are asserted separately in the port
+# section above; this is the guard that the warning cannot drift back.
+assert_eq "both warnings in sane_port go to stderr" "2" \
+    "$(sed -n '/^sane_port()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform" | grep -c 'log_warn "event=port_.*" >&2$')"
+assert_eq "and none goes to stdout" "0" \
+    "$(sed -n '/^sane_port()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform" | grep -c 'log_warn "event=port_.*"$')"
+
+# ============================================================
+echo
+echo "=== Found in the forks: a reload FTL never got is still owed ==="
+# ------------------------------------------------------------
+# gravity.db is swapped in and then FTL is told to reopen it. When the telling
+# failed the hash was left unrecorded "to retry next cycle" -- but the next
+# cycle finds the new file already in place, calls it unchanged, never reloads
+# and records the hash, leaving FTL on the old list for good. The restart after
+# settings was not checked at all.
+_sp="$(cat "$SCRIPT_DIR/../pihole-ha-sync-pull")"
+_rl="$(sed -n '/^reload_ftl_for_sync()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-sync-pull")"
+assert_contains "the debt is written down before the attempt" "$_rl" ': > "$FTL_RELOAD_PENDING"'
+assert_contains "a failed reload leaves it standing"          "$_rl" "platform_ftl_restart 9>&- || return 1"
+assert_contains "and only a delivered one clears it"          "$_rl" 'rm -f "$FTL_RELOAD_PENDING"'
+assert_true "the write precedes the reload, the clear follows it" \
+    [ "$(printf '%s\n' "$_rl" | grep -n ': > ' | cut -d: -f1)" -lt "$(printf '%s\n' "$_rl" | grep -n 'platform_ftl_restart' | cut -d: -f1)" ]
+# It has to be collected before the "already up to date" exit, or a node whose
+# config has not changed since would never get to it.
+_ln_debt="$(grep -n '^if \[\[ -f "\$FTL_RELOAD_PENDING" \]\]' "$SCRIPT_DIR/../pihole-ha-sync-pull" | cut -d: -f1)"
+_ln_hash="$(grep -n '^LOCAL_HASH=' "$SCRIPT_DIR/../pihole-ha-sync-pull" | head -1 | cut -d: -f1)"
+assert_true "an owed reload is collected before the up-to-date exit" [ "${_ln_debt:-99999}" -lt "${_ln_hash:-0}" ]
+assert_contains "it does not survive a reboot, which starts a fresh FTL" "$_sp" 'FTL_RELOAD_PENDING="$SYNC_DIR/ftl-reload-pending"'
+# Class guard: no reload in this script may bypass the bookkeeping, except the
+# one recovery path that already ignores its result on purpose.
+assert_eq "every reload that matters goes through it (two applies and the retry)" "3" \
+    "$(grep -c 'if reload_ftl_for_sync; then' "$SCRIPT_DIR/../pihole-ha-sync-pull")"
+assert_eq "none is fired and forgotten" "" \
+    "$(grep -nE '^\s*platform_ftl_restart\s*$' "$SCRIPT_DIR/../pihole-ha-sync-pull")"
+# A reload that "failed" because pgrep's first entry was short-lived would now
+# be retried forever, so liveness is judged on what actually took the signal.
+_fr="$(sed -n '/^platform_ftl_restart()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform")"
+assert_contains "liveness is checked on the signalled processes" "$_fr" 'for pid in "${signalled[@]}"; do'
+assert_not_contains "not on whichever was listed first"          "$_fr" 'kill -0 "${pids[0]}"'
+
+# ============================================================
+echo
+echo "=== DHCP settings in the Pi-hole container's environment ==="
+# ------------------------------------------------------------
+# The sidecar drives DHCP with its own pihole-FTL process, which has none of the
+# Pi-hole container's FTLCONF_dhcp_* variables. Measured on FTL v6.8 in real
+# containers: with FTLCONF_dhcp_active=true the sidecar's stand-down "succeeds"
+# while the port-67 listener stays up; with the range given only as
+# FTLCONF_dhcp_start/end/router, activation fails with "DHCP start address is
+# not valid". After the wrapper: 0 forced variables, the sidecar reads the
+# range, and the listener follows true and false. With failover off, the same
+# container shows the original behaviour, which is the control.
+_wrap="$SCRIPT_DIR/../docker/pihole-ha-inject-docker.sh"
+_wb="$(sed -n '/^_ha_conf="\${PIHOLE_HA_NODES_CONF/,/^# Run injection in background/p' "$_wrap")"
+_run_wrap() {   # $1 = nodes.conf contents; prints what the stub was asked and what is left in the environment
+    local _conf _calls; _conf="$(mktemp)"; _calls="$(mktemp)"; printf '%b' "$1" > "$_conf"
+    (
+        export PIHOLE_HA_NODES_CONF="$_conf"
+        export FTLCONF_dhcp_active=true FTLCONF_dhcp_start=10.0.0.100 FTLCONF_dhcp_hosts='a;b' FTLCONF_dns_port=53
+        # The wrapper discards the CLI's output, so the stub records to a file.
+        pihole-FTL() { [[ "$2" == "dhcp.hosts" ]] && return 1; echo "set:$2=$3" >> "$_calls"; }
+        eval "$_wb" 2>&1
+        cat "$_calls"
+        echo "left:$(compgen -e | grep -i '^FTLCONF_' | sort | tr '\n' ' ')"
+    )
+    rm -f "$_conf" "$_calls"
+}
+_on="$(_run_wrap 'HA_ENABLED=true\nDHCP_HA=true\n')"
+assert_contains "a scalar setting is moved into pihole.toml"      "$_on" "set:dhcp.start=10.0.0.100"
+assert_contains "the boot guard switches DHCP off before election" "$_on" "set:dhcp.active=false"
+assert_not_contains "the forced value is never written"           "$_on" "set:dhcp.active=true"
+assert_contains "the switch is dropped and the operator is told"  "$_on" "ignoring FTLCONF_dhcp_active=true"
+assert_contains "what could not be moved is put back, not lost"   "$_on" "left:FTLCONF_dhcp_hosts FTLCONF_dns_port "
+assert_contains "and that is said too"                            "$_on" "could not move FTLCONF_dhcp_hosts"
+_off="$(_run_wrap 'HA_ENABLED=true\nDHCP_HA=false\n')"
+assert_eq "a DNS-only install is left exactly as configured" \
+    "left:FTLCONF_dhcp_active FTLCONF_dhcp_hosts FTLCONF_dhcp_start FTLCONF_dns_port " "$_off"
+_hoff="$(_run_wrap 'HA_ENABLED=false\nDHCP_HA=true\n')"
+assert_contains "so is a cluster with HA switched off" "$_hoff" "left:FTLCONF_dhcp_active"
+assert_contains "quoted values in nodes.conf are read" \
+    "$(_run_wrap 'HA_ENABLED="true"\nDHCP_HA="true"\n')" "ignoring FTLCONF_dhcp_active"
+assert_true "it runs before FTL is started" \
+    [ "$(grep -n '^_ha_conf=' "$_wrap" | cut -d: -f1)" -lt "$(grep -n '^exec "\$_real_entrypoint"' "$_wrap" | cut -d: -f1)" ]
+# Package and LXC installs can read the running server's environment directly.
+_ef="$(sed -n '/^platform_dhcp_env_forced()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform")"
+assert_contains "the running server's environment is what is read" "$_ef" '/proc/$pid/environ'
+assert_contains "an unreadable one is silence, not noise"          "$_ef" '} 2>/dev/null'
+_sd="$(sed -n '/^platform_set_dhcp()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform")"
+assert_contains "a forced switch is reported as a failure"   "$_sd" "event=dhcp_env_forced"
+assert_contains "and never as a success"                     "$_sd" "return 1"
+assert_contains "the reading follows the server, not the file" \
+    "$(sed -n '/^platform_get_dhcp()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform")" "platform_dhcp_env_forced &&"
+assert_contains "the daemon says so at startup" "$(cat "$SCRIPT_DIR/../pihole-ha")" 'if [[ "$DHCP_HA" == "true" ]] && _dhcp_forced="$(platform_dhcp_env_forced)"; then'
+
+# ============================================================
+echo
+echo "=== A DNS-only cluster is not offered a DHCP master ==="
+# ------------------------------------------------------------
+# With DHCP_HA=false the router hands out leases and pihole-ha never switches
+# DHCP anywhere, so the DHCP Master box was a row of buttons that controlled
+# nothing -- asked for by someone running exactly that. Verified on a live node:
+# the page renders the row display:none from a DNS-only nodes.conf and without
+# it from a managed one; and in a browser, with only the status file's dhcp_ha
+# changed underneath an open page: hidden with no master polls, shown with its
+# three buttons when it turns true, hidden again when it turns false.
+_lpg="$(cat "$SCRIPT_DIR/../ha.lp")"
+_js="$(cat "$SCRIPT_DIR/../ha.js")"
+assert_contains "the page reads the mode from nodes.conf"      "$_lpg" 'elseif k == "DHCP_HA" then ha_dhcp_managed ='
+assert_contains "unset means managed, as the daemon defaults"  "$_lpg" "local ha_dhcp_managed = true"
+assert_contains "only an explicit false leaves the box out"    "$_lpg" '~= "false")'
+assert_contains "the row is rendered already hidden, no flash" "$_lpg" '<div class="row" id="master-row"<? if not ha_dhcp_managed then ?> style="display:none"<? end ?>>'
+_adm="$(sed -n '/function applyDhcpMode()/,/^    }/p' "$SCRIPT_DIR/../ha.js")"
+assert_contains "the status file keeps it honest afterwards"   "$_adm" '$("#master-row").toggle(dhcpManaged);'
+assert_contains "an absent or odd value changes nothing"       "$_adm" 'typeof statusData.dhcp_ha !== "boolean"'
+assert_contains "a cluster that starts managing DHCP gets its box filled at once" "$_adm" "if (dhcpManaged) pollMaster();"
+assert_contains "every status reply is consulted"              "$_js" "statusData = data;
+                applyDhcpMode();"
+assert_contains "a hidden box is not polled for"               "$(sed -n '/    function pollMaster()/,/^    }/p' "$SCRIPT_DIR/../ha.js")" "if (!dhcpManaged) return;"
+# The flag is read by the first polls, so it has to exist before them.
+assert_true "the mode is known before the first poll" \
+    [ "$(grep -n 'var dhcpManaged = ' "$SCRIPT_DIR/../ha.js" | cut -d: -f1)" -lt "$(grep -n '^    pollMaster();' "$SCRIPT_DIR/../ha.js" | head -1 | cut -d: -f1)" ]
+
+# ============================================================
+# A DNS-only cluster is not told its VIP needs Pi-hole DHCP
+# ============================================================
+# Reported by a DNS-only user whose DHCP is on OPNsense: the VIP box said the
+# address "follows the active DHCP node" and is "added ... in DHCP leases", so
+# he read the VIP as unavailable to him. The daemon has run a DNS-health VIP
+# for such clusters all along (dns_only_vip_cycle); only the page said otherwise.
+#
+# The guard is on the class, not the sentences: outside the DHCP Master row
+# (which a DNS-only cluster does not get) and the new-device notifier (which is
+# about leases by definition), no line of page text may talk about DHCP being
+# failed over or followed unless the mode conditional is on that line or the
+# line sits in a mode branch.
+echo; echo "=== DNS-only wording ==="
+_lpg="$(cat "$SCRIPT_DIR/../ha.lp")"
+_dhcp_text_unguarded() {
+    awk '
+        /<!-- Row 1b: DHCP Master Override/ { skip=1 }
+        /<!-- Row 1c/                       { skip=0 }
+        /<\? if ha_dhcp_managed then \?>[[:space:]]*$/ { branch=1; next }
+        /^<\? else \?>[[:space:]]*$/ { if (branch==1) branch=2; next }
+        /^<\? end \?>[[:space:]]*$/  { branch=0; next }
+        skip || branch==1 { next }
+        /^(local|--|[[:space:]]*(if|elseif|local) )/ { next }
+        /active DHCP|DHCP master|DHCP failover|fail over DHCP|DHCP node|in DHCP leases/ {
+            if ($0 !~ /ha_dhcp_managed/) print FNR": "$0
+        }
+    ' "$1"
+}
+assert_eq "no DHCP-failover wording reaches a DNS-only page" "" "$(_dhcp_text_unguarded "$SCRIPT_DIR/../ha.lp")"
+# Positive control: the same scan must catch the sentence that misled him.
+_ctl="$(mktemp)"; printf '%s\n' '<p>' 'A floating IP that orbits the active DHCP node.' '</p>' > "$_ctl"
+assert_contains "the scan finds the old sentence" "$(_dhcp_text_unguarded "$_ctl")" "active DHCP node"
+rm -f "$_ctl"
+assert_contains "it says outright that Pi-hole need not be the DHCP server" "$_lpg" "does not need to be your DHCP server"
+# A switch with no address behind it moves nothing; say so instead of showing
+# "VIP Address:" followed by a blank.
+assert_contains "an unset VIP is named"            "$_lpg" '<strong>No VIP address is set</strong>'
+assert_contains "and the way to set one is right there" "$_lpg" 'id="vip-address"'
+assert_contains 'VIP="" counts as unset too'       "$_lpg" 'ha_vip = (v:gsub("[\"'"'"'%s]", ""))'
+assert_contains "the toggle note names the right authority" "$(cat "$SCRIPT_DIR/../ha.js")" '" (only the primary can toggle)"'
+
+# ============================================================
+# "pihole-ha update" inside the Docker sidecar
+# ============================================================
+# Reported from a Docker node: "docker exec -it pihole-ha pihole-ha update" ran
+# the bare-metal updater, which overwrote the scripts the running daemon was
+# started from and the VERSION file (so the node then claimed the new release
+# while running the old code -- reproduced: the daemon's md5 changed, VERSION
+# read 3.19.40 on a 3.19.34 process) and died at /etc/systemd/system.
+echo; echo "=== Update inside a container ==="
+_ins="$(cat "$SCRIPT_DIR/../install.sh")"
+_cli="$(cat "$SCRIPT_DIR/../pihole-ha-cli")"
+eval "$(grep '^_in_container() {' "$SCRIPT_DIR/../install.sh")"   # a one-line function
+_tc="$(mktemp -d)"; touch "$_tc/dockerenv"; mkdir "$_tc/systemd"
+assert_true  "a container without systemd is recognised"        _in_container "$_tc/dockerenv" "$_tc/none"
+assert_false "a container that does run systemd is not refused" _in_container "$_tc/dockerenv" "$_tc/systemd"
+assert_false "bare metal is not refused"                        _in_container "$_tc/none" "$_tc/systemd"
+rm -rf "$_tc"
+# The CLI already inside every existing container fetches install.sh and runs
+# it, so the guard has to sit in install.sh, ahead of every mode that writes.
+_g="$(grep -n '^if _in_container; then' "$SCRIPT_DIR/../install.sh" | cut -d: -f1)"
+_u="$(grep -n '^if \[\[ "${1:-}" == "--update" \]\]; then' "$SCRIPT_DIR/../install.sh" | cut -d: -f1)"
+_x="$(grep -n -- '--uninstall' "$SCRIPT_DIR/../install.sh" | grep -v '^[0-9]*:#' | head -1 | cut -d: -f1)"
+assert_true "the installer refuses before the update path"    [ -n "$_g" -a "$_g" -lt "$_u" ]
+assert_true "and before the uninstall path"                   [ "$_g" -lt "$_x" ]
+assert_contains "the CLI refuses before fetching anything" "$(sed -n '/^_run_installer()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-cli" | head -3)" "_refuse_in_container"
+# Both must give the same host-side steps, in the order that was measured to
+# work: the sidecar first (it stages the new page), then a restart of both.
+_steps_of() { grep -o 'docker compose [a-z -]*' <<< "$1" | sed 's/ *$//' | awk '!seen[$0]++' | tr '\n' '|'; }
+_want="docker compose build pihole-ha|docker compose up -d pihole-ha|docker compose restart|docker compose up -d|"
+assert_eq "installer steps" "$_want" "$(_steps_of "$(sed -n '/^_container_help()/,/^}/p' "$SCRIPT_DIR/../install.sh")")"
+assert_eq "CLI steps"       "$_want" "$(_steps_of "$(sed -n '/^_container_update_steps()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-cli")")"
+assert_contains "the version check does not suggest the bare-metal command there" "$_cli" "if _in_container; then"
+_di="$(cat "$SCRIPT_DIR/../docker-install.sh")"
+assert_not_contains "the Docker update no longer hides a failed build" "$_di" 'docker compose build --no-cache pihole-ha >/dev/null 2>&1'
+assert_contains "and restarts Pi-hole so the new page is loaded"       "$_di" 'docker compose restart >/dev/null 2>&1'
+
+# ============================================================
+# A log line is not part of an API reply
+# ============================================================
+# The request handler's stdout is the HTTP reply. _log echoes to stdout, so one
+# warning during a request -- load_sync_conf warns about an unknown SYNC_ key on
+# every call -- landed ahead of the status line and curl rejected the whole
+# answer (measured: exit 1, 0 bytes; the Config Sync box went dead).
+echo; echo "=== API replies carry no log lines ==="
+_dash="$SCRIPT_DIR/../pihole-ha-dash"
+assert_not_contains "the handler's stderr is not wired into the socket" "$(grep -n '^exec socat' "$_dash")" ",stderr"
+_reply="$(
+    _d="$(mktemp -d)"; printf 'SYNC_ENABLED=true\nSYNC_UPTREAMS=true\n' > "$_d/sync.conf"
+    # The handler's own preamble: source the platform, then its _log override.
+    . "$SCRIPT_DIR/../pihole-ha-platform" 2>/dev/null
+    eval "$(sed -n '/^    _log() {$/,/^    }$/p' "$_dash")"
+    logger() { :; }
+    load_sync_conf "$_d/sync.conf" 2>"$_d/err"
+    printf 'REPLY'
+    printf '|%s' "$(grep -c sync_conf_unknown_key "$_d/err")"
+    rm -rf "$_d"
+)"
+assert_eq "a warning during a request goes to stderr, not the reply" "REPLY|1" "$_reply"
+# Positive control: with the platform's own _log the same call does pollute stdout.
+_ctl="$(
+    _d="$(mktemp -d)"; printf 'SYNC_UPTREAMS=true\n' > "$_d/sync.conf"
+    . "$SCRIPT_DIR/../pihole-ha-platform" 2>/dev/null; logger() { :; }
+    load_sync_conf "$_d/sync.conf" 2>/dev/null | grep -c sync_conf_unknown_key; rm -rf "$_d"
+)"
+assert_eq "control: the stock logger does write to stdout" "1" "$_ctl"
+
+# ============================================================
+# An unreadable reply is shown, not guessed at
+# ============================================================
+# Reported twice from a Docker cluster: "Pi-hole answered the panel with
+# something other than data -- almost always its login page. Reload this page
+# and log in again", with "these tips don't fix the issue". The text was a guess
+# printed for every reply that would not parse, so the report carried nothing to
+# diagnose from. Only a reply that is a page is called one; the rest is quoted.
+echo; echo "=== Unreadable replies ==="
+_hjs="$SCRIPT_DIR/../ha.js"
+assert_not_contains "the blanket login-page guess is gone" "$(cat "$_hjs")" "something other than data"
+if command -v node >/dev/null 2>&1; then
+    _ur() {
+        node -e '
+            const src = require("fs").readFileSync(process.argv[1], "utf8");
+            const m = src.match(/    function unparsedReply\(xhr\) \{[\s\S]*?\n    \}\n/);
+            const f = new Function(m[0] + "; return unparsedReply;")();
+            process.stdout.write(f({status: +process.argv[2], responseText: process.argv[3]}));
+        ' "$_hjs" "$1" "$2"
+    }
+    assert_contains "a login page is still called one"   "$(_ur 200 '<!DOCTYPE html><html><body>login</body></html>')" "a web page instead of data"
+    assert_contains "an empty reply is called empty"     "$(_ur 200 $'\n')" "an empty reply (HTTP 200, 0 bytes)"
+    assert_contains "a stray log line is quoted"         "$(_ur 200 '2026-11-16T07:15:00 [] [WARN] event=x {"enabled":true}')" 'It starts: 2026-11-16T07:15:00 [] [WARN] event=x {"enabled":true}'
+    assert_contains "truncated JSON is quoted"           "$(_ur 200 '{"enabled":true,"gravity":')" 'It starts: {"enabled":true,"gravity":'
+    assert_not_contains "and is not blamed on the login" "$(_ur 200 '{"enabled":true,"gravity":')" "log in again"
+    _long="$(printf 'x%.0s' $(seq 1 900))"
+    assert_true "a long reply is cut, not dumped into the page" [ "$(_ur 200 "$_long" | wc -c)" -lt 330 ]
+fi
+
+# ============================================================
+# The VIP address can be set from the panel, and reaches every node
+# ============================================================
+# The address was settable only at install time. A DNS-only user who declined
+# it there later switched "VIP Enabled" on and got "VIP Address:" followed by a
+# blank: the switch flipped VIP_ENABLED and nothing could set VIP short of
+# editing nodes.conf on every node.
+echo; echo "=== VIP address in the panel ==="
+_dash="$SCRIPT_DIR/../pihole-ha-dash"; _dmn="$SCRIPT_DIR/../pihole-ha"
+_vset="$(sed -n '/^        \/api\/vip\/set\*)/,/^            ;;/p' "$_dash")"
+assert_contains "the write is authenticated before anything else" "$(head -22 <<< "$_vset")" 'if ! _check_auth "$_qs"; then _send_401; exit 0; fi'
+assert_contains "only the VIP authority may start a change"       "$_vset" '_is_vip_authority || _vs_err='
+assert_contains "a node address is refused"                       "$_vset" '_is_known_node "$_vs_ip"'
+assert_contains "the gateway is refused"                          "$_vset" '"$_vs_ip" == "$_GATEWAY"'
+assert_contains "an announcement no newer than ours is ignored"   "$_vset" '(( _vs_gen <= _VIP_GEN ))'
+assert_contains "accepted is not the same as answered"            "$_vset" "\"\$_PROPAGATE_BODY\" == *'\"ok\":true'*"
+assert_contains "every peer's result is returned"                 "$_vset" '"peers":[%s]'
+assert_contains "the panel only forwards digits and dots"         "$(sed -n '/^elseif action == "vip-set" then/,/^elseif/p' "$SCRIPT_DIR/../ha-api.lp")" 'ip:match("^%d+%.%d+%.%d+%.%d+$")'
+assert_contains "switching on with no address asks for one"       "$(cat "$SCRIPT_DIR/../ha.js")" 'if (vipCfg && !vipCfg.vip_enabled && !vipCfg.vip) {'
+assert_contains "a poll does not overwrite a half-typed address"  "$(cat "$SCRIPT_DIR/../ha.js")" 'if (!$addr.is(":focus") && !vipDirty)'
+
+# The switch used to be announced as "toggle" -- relative, so a node that
+# missed one stayed inverted. It now announces the value.
+_vtog="$(sed -n '/^        \/api\/vip\/toggle\*)/,/^            ;;/p' "$_dash")"
+assert_contains "the switch announces its value"               "$_vtog" '/api/vip/set?ip=$_VIP&enabled=$_NEW_VIP&gen=$_VIP_GEN&propagated=1'
+assert_contains "and falls back for a peer on an older release" "$_vtog" '|| _propagate "$_node" "/api/vip/toggle?propagated=1"'
+
+# _propagate returned the status of its logout call, so a peer whose pihole-ha
+# was stopped but whose Pi-hole answered was reported as updated (measured).
+_prc="$(
+    eval "$(extract_fn "$_dash" _propagate)"
+    declare -A _NODE_PORTS=()
+    _get_peer_sid() { echo SID; }
+    curl() { case "$*" in *DELETE*) return 0 ;; *) return 7 ;; esac; }
+    _propagate 10.0.0.2 "/api/vip/set?x=1"; printf '%s' "$?"
+)"
+assert_eq "a refused push is a failure even when the logout works" "7" "$_prc"
+_prc="$(
+    eval "$(extract_fn "$_dash" _propagate)"
+    declare -A _NODE_PORTS=()
+    _get_peer_sid() { echo SID; }
+    curl() { case "$*" in *DELETE*) return 22 ;; *) echo '{"ok":true}'; return 0 ;; esac; }
+    _propagate 10.0.0.2 "/api/vip/set?x=1"; printf '%s|%s' "$?" "$_PROPAGATE_BODY"
+)"
+assert_eq "a push that landed is a success even when the logout fails" '0|{"ok":true}' "$_prc"
+
+# A node that was down when the address changed adopts it on return.
+_adopt() {   # $1 own gen  $2 peer reply  -> "rc|file contents"
+    (
+        NODES_CONF="$(mktemp)"; printf 'GATEWAY=10.0.0.1\nVIP=10.0.0.50\nVIP_ENABLED=true\n' > "$NODES_CONF"
+        VIP=10.0.0.50 VIP_ENABLED=true VIP_GEN="$1" HEALTH_TIMEOUT=1
+        . "$SCRIPT_DIR/../pihole-ha-platform" 2>/dev/null
+        log_warn() { :; }
+        curl() { printf '%s' "$_reply"; }
+        _reply="$2"
+        eval "$(extract_fn "$_dmn" adopt_vip_conf)"
+        adopt_vip_conf 10.0.0.2 9; rc=$?
+        printf '%s|%s' "$rc" "$(grep -E '^(VIP|VIP_ENABLED|VIP_GEN)=' "$NODES_CONF" | tr '\n' ' ')"
+        rm -f "$NODES_CONF"
+    )
+}
+assert_eq "newer settings are adopted" "0|VIP=10.0.0.60 VIP_ENABLED=false VIP_GEN=4 " \
+    "$(_adopt 3 '{"vip":"10.0.0.60","vip_enabled":false,"is_master":true,"gen":4}')"
+assert_eq "a cleared address is adopted too" "0|VIP= VIP_ENABLED=false VIP_GEN=4 " \
+    "$(_adopt 3 '{"vip":"","vip_enabled":false,"is_master":true,"gen":4}')"
+assert_eq "settings that are not newer are left alone" "1|VIP=10.0.0.50 VIP_ENABLED=true " \
+    "$(_adopt 4 '{"vip":"10.0.0.60","vip_enabled":false,"is_master":true,"gen":4}')"
+assert_eq "a peer on an older release (no generation) is left alone" "1|VIP=10.0.0.50 VIP_ENABLED=true " \
+    "$(_adopt 0 '{"vip":"10.0.0.60","vip_enabled":true,"is_master":true}')"
+assert_eq "a malformed address is never written" "1|VIP=10.0.0.50 VIP_ENABLED=true " \
+    "$(_adopt 0 '{"vip":"10.0.0.60; reboot","vip_enabled":true,"is_master":true,"gen":4}')"
+assert_contains "the reconcile asks only when a peer says its settings are newer" \
+    "$(sed -n '/^reconcile_node_order() {/,/^}/p' "$_dmn")" '(( peer_vgen > VIP_GEN ))'
+# Changing the address must give the old one back: has_vip/remove_vip only look
+# at $VIP, so it would otherwise stay bound for good (seen live: event=vip_released).
+_rvc="$(sed -n '/^reload_vip_conf() {/,/^}/p' "$_dmn")"
+assert_contains "the old address is released when it changes" "$_rvc" 'if [[ -n "$prev_vip" && "$VIP" != "$prev_vip" ]]; then'
+assert_contains "the installer says where to add one later" "$(cat "$SCRIPT_DIR/../install.sh")" 'You can add one later: Pi-hole admin > HA Cluster > Virtual IP.'
+
+# ============================================================
+# The page templates compile
+# ============================================================
+# Every other check on ha.lp reads its text. A template with one stray
+# "<? end ?>" passes all of them and renders as a single line -- "attempt to
+# call a userdata value" -- in place of the whole HA page. Translate the page to
+# the Lua it becomes and compile it with Pi-hole's own compiler, where one is
+# at hand.
+echo; echo "=== Last-pull record survives overlapping pulls ==="
+
+# G241, Discourse 86667: two pulls overlapped, each opened sync-last-pull with
+# ">" and the shorter "applied" line landed on top of the longer "unchanged"
+# one, leaving "...applied\nd". The newline went into the JSON and the panel
+# could not read the reply. These run the shipped lines, not copies.
+_lpd="$(mktemp -d)"
+_lp_reader="$(grep -A1 '_lp=""; \[\[ -r /etc/pihole-ha/sync-last-pull' "$SCRIPT_DIR/../pihole-ha-dash" | sed "s|/etc/pihole-ha/sync-last-pull|$_lpd/sync-last-pull|g")"
+_lp_json() {
+    ( eval "$_lp_reader"
+      printf '{"last_pull":"%s","last_pull_status":"%s"}' "${_lp%% *}" "${_lp##* }" )
+}
+assert_true "the reader lines were found in pihole-ha-dash" test -n "$_lp_reader"
+printf '2026-11-14T02:04:31Z applied\nd\n' > "$_lpd/sync-last-pull"
+assert_eq "a damaged record still gives one-line JSON" \
+    '{"last_pull":"2026-11-14T02:04:31Z","last_pull_status":"applied"}' "$(_lp_json)"
+printf 'garbage "quote\n' > "$_lpd/sync-last-pull"
+assert_eq "an unrecognised record is reported as never, not passed through" \
+    '{"last_pull":"","last_pull_status":""}' "$(_lp_json)"
+printf '2026-11-14T02:04:31Z unchanged\n' > "$_lpd/sync-last-pull"
+assert_eq "a normal record is passed through" \
+    '{"last_pull":"2026-11-14T02:04:31Z","last_pull_status":"unchanged"}' "$(_lp_json)"
+rm -f "$_lpd/sync-last-pull"
+assert_eq "no record yet" '{"last_pull":"","last_pull_status":""}' "$(_lp_json)"
+
+# The writer: many overlapping writes must leave exactly one whole line.
+_rp_src="$(sed -n '/^_record_pull() {$/,/^}$/p' "$SCRIPT_DIR/../pihole-ha-sync-pull" | sed "s|/etc/pihole-ha/|$_lpd/|g")"
+( eval "$_rp_src"
+  for _i in $(seq 40); do _record_pull unchanged & _record_pull applied & done; wait )
+assert_eq "40 overlapping writes leave one line" "1" "$(wc -l < "$_lpd/sync-last-pull" | tr -d ' ')"
+assert_true "and it is a whole record" grep -Eq '^[0-9TZ:-]+ (applied|unchanged)$' "$_lpd/sync-last-pull"
+assert_eq "no temp files are left behind" "" "$(ls -A "$_lpd" | grep -v '^sync-last-pull$')"
+rm -rf "$_lpd"
+
+assert_contains "only one pull runs at a time" \
+    "$(cat "$SCRIPT_DIR/../pihole-ha-sync-pull")" 'flock -n 9'
+assert_contains "a requested pull waits for the one in progress" \
+    "$(cat "$SCRIPT_DIR/../pihole-ha-sync-pull")" 'until flock -n 9; do'
+# busybox flock, in the Docker sidecar, has no -w: it fails at once.
+assert_not_contains "without the option busybox flock does not have" \
+    "$(grep -v '^ *#' "$SCRIPT_DIR/../pihole-ha-sync-pull")" 'flock -w'
+
+echo; echo "=== Refusals say why ==="
+
+# G241, Discourse 86667 #219: saving the VIP and the sync interval answered
+# "unauthorized" and nothing else. The API had the cause in "reason" all along.
+_hajs="$(cat "$SCRIPT_DIR/../ha.js")"
+if command -v node >/dev/null 2>&1; then
+    _rt="$(sed -n '/^    function refusalText(data, fallback) {$/,/^    }$/p' "$SCRIPT_DIR/../ha.js")"
+    assert_eq "a refusal is shown with its reason" \
+        "unauthorized — this node's Pi-hole rejected the session" \
+        "$(node -e "$_rt; process.stdout.write(refusalText({error:'unauthorized',reason:\"this node's Pi-hole rejected the session\"},'Failed'))")"
+    assert_eq "an error without a reason is shown as it is" "nope" \
+        "$(node -e "$_rt; process.stdout.write(refusalText({error:'nope'},'Failed'))")"
+    assert_eq "no error falls back" "Failed" \
+        "$(node -e "$_rt; process.stdout.write(refusalText(null,'Failed'))")"
+fi
+assert_not_contains "no control prints the bare error word" "$_hajs" 'data.error || "'
+assert_not_contains "nor through a ternary" "$_hajs" 'data.error ? data.error'
+assert_contains "the API sends the reason with a refusal" \
+    "$(cat "$SCRIPT_DIR/../pihole-ha-dash")" '{"error":"unauthorized","auth_required":true,"reason":%s}'
+
+echo; echo "=== Notifications go out without dig ==="
+
+# sounds2k, Discourse 86667 #218: Test worked, failover sent nothing. The
+# Docker sidecar had no dig, and notify gave up when dig returned no address.
+_nt() {  # $1 = "dig" to provide one, anything else to hide it
+    ( source "$SCRIPT_DIR/../pihole-ha-platform" 2>/dev/null
+      log_warn() { echo "WARN $*"; }; log_info() { :; }
+      if [[ "$1" == dig ]]; then dig() { echo 104.20.1.1; }; else dig() { return 127; }; fi
+      curl() { echo "CURL $*"; echo '{"status":1}'; }
+      _notify_tag_muted() { return 1; }
+      PO_ENABLED=true PO_USER=u PO_TOKEN=t PO_TITLE=x NODES=() LOCAL_IP=""
+      eval "$(declare -f notify | sed 's/_po_resp="\$(curl/_po_resp="$(curl >\&2/')" 2>/dev/null
+      notify "hello" 2>&1 )
+}
+assert_contains "with no dig the message is still sent" "$(_nt nodig)" "CURL "
+assert_not_contains "and curl resolves the name itself" "$(_nt nodig)" "--resolve"
+assert_contains "with dig the resolved address is pinned" "$(_nt dig)" "--resolve api.pushover.net:443:104.20.1.1"
+assert_contains "a send that fails is logged" \
+    "$(cat "$SCRIPT_DIR/../pihole-ha-platform")" 'event=notify_failed'
+assert_contains "the sidecar image ships dig" \
+    "$(cat "$SCRIPT_DIR/../docker/Dockerfile")" 'bind-tools'
+
+echo; echo "=== Finding this node's own Pi-hole API ==="
+
+# G241, Discourse 86667: every write refused with "could not reach this node's
+# own Pi-hole API". The address was one guess -- http://localhost:<leading
+# digits of webserver.port> -- which is wrong for an address-bound or TLS-first
+# setting. Measured on a real Pi-hole: "127.0.0.1:8081o" asked port 127.
+_pa_src="$(sed -n '/^    _pihole_base_candidates() {$/,/^    _send_401() {$/p' "$SCRIPT_DIR/../pihole-ha-dash" | sed '$d')"
+_pa_cands() { ( eval "$_pa_src"; _PIHOLE_PORT=80; unset PIHOLE_WEB_PORT; _LOCAL_IP=""; _pihole_base_candidates "$1" | grep -v 127.0.0.1 | tr '\n' ' ' ); }
+# G241 again: stock ports, yet "curl rc=56" on http and "rc=35" on https. That
+# is Pi-hole's access list resetting a source it does not allow -- reproduced
+# with webserver.acl=+<lan>: localhost (::1) and 127.0.0.1 are reset, the
+# node's own address answers.
+assert_eq "localhost is also asked as 127.0.0.1 and as the node's own address" \
+    "http://localhost:80 https://localhost:443 http://127.0.0.1:80 https://127.0.0.1:443 http://192.168.2.253:80 https://192.168.2.253:443 " \
+    "$( eval "$_pa_src"; _PIHOLE_PORT=80; unset PIHOLE_WEB_PORT; _LOCAL_IP=192.168.2.253; _pihole_base_candidates '80o,443os,[::]:80o,[::]:443os' | tr '\n' ' ' )"
+assert_eq "the stock setting" "http://localhost:80 https://localhost:443 " \
+    "$(_pa_cands '80o,443os,[::]:80o,[::]:443os')"
+assert_eq "a listener bound to an address is asked on that address" \
+    "http://192.168.2.253:80 http://localhost:80 https://192.168.2.253:443 " \
+    "$(_pa_cands '192.168.2.253:80o,192.168.2.253:443os')"
+assert_eq "TLS first, and a redirect-only port is not a candidate of its own" \
+    "http://localhost:80 https://localhost:443 " "$(_pa_cands '443s,80r')"
+assert_eq "nothing configured still asks port 80" "http://localhost:80 " "$(_pa_cands '')"
+# $1 = base that answers, $2 = its reply
+_pa_auth() {
+    ( eval "$_pa_src"; _PIHOLE_PORT=80; unset PIHOLE_WEB_PORT
+      _ANS_BASE="$1" _ANS_BODY="$2" _PIHOLE_BASE=""
+      function pihole-FTL { echo '443s,80r'; }
+      curl() { local u="${*: -1}"; [[ "$u" == "$_ANS_BASE"/* ]] && { echo "$_ANS_BODY"; return 0; }; return 7; }
+      _rc=0; _pihole_has_auth || _rc=$?
+      echo "rc=$_rc base=$_PIHOLE_BASE tried=$_PIHOLE_PROBE_TRIED" )
+}
+assert_contains "a password is found on the TLS port when plain HTTP is refused" \
+    "$(_pa_auth https://localhost:443 '{"error":{"key":"unauthorized"}}')" "rc=0 base=https://localhost:443"
+assert_contains "no password is recognised from the API's own answer" \
+    "$(_pa_auth https://localhost:443 '{"blocking":"enabled"}')" "rc=1 base=https://localhost:443"
+assert_contains "some other reply is never read as 'no password'" \
+    "$(_pa_auth http://localhost:80 '<html>"moved"</html>')" "rc=2"
+assert_contains "and the refusal names what was tried" \
+    "$(_pa_auth http://nowhere:1 x)" "http://localhost:80 (curl rc=7), https://localhost:443 (curl rc=7), http://127.0.0.1:80 (curl rc=7)"
+
+echo; echo "=== Templates compile ==="
+_lp2lua() {
+    perl -0777 -ne 'my $s=$_; my $o=""; while($s=~/\G(.*?)<\?(=?)(.*?)\?>/sgc){ $o.="mg.write[==[".$1."]==]\n" if length $1; $o.= $2 ? "mg.write($3)\n" : "$3\n"; } $s=~/\G(.*)\z/s; $o.="mg.write[==[$1]==]\n"; print $o' "$1"
+}
+_luac=()
+if command -v pihole-FTL >/dev/null 2>&1; then _luac=(pihole-FTL luac -p -)
+elif command -v luac >/dev/null 2>&1; then _luac=(luac -p -)
+elif command -v docker >/dev/null 2>&1 && docker image inspect pihole/pihole:latest >/dev/null 2>&1; then
+    _luac=(docker run --rm -i --entrypoint pihole-FTL pihole/pihole:latest luac -p -)
+fi
+if (( ${#_luac[@]} )) && command -v perl >/dev/null 2>&1; then
+    for _t in ha.lp ha-api.lp; do
+        assert_eq "$_t compiles" "" "$(_lp2lua "$SCRIPT_DIR/../$_t" | "${_luac[@]}" 2>&1)"
+    done
+    _bad="$(mktemp)"; printf '%s\n' '<? if x then ?>a<? end ?>' '<? end ?>' > "$_bad"
+    assert_true "control: a stray end is caught" [ -n "$(_lp2lua "$_bad" | "${_luac[@]}" 2>&1)" ]
+    rm -f "$_bad"
+else
+    printf "  SKIP  no Lua compiler here (pihole-FTL, luac or the pihole/pihole image)\n"
+fi
 
 # ============================================================
 
