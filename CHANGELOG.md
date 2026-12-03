@@ -2,6 +2,19 @@
 
 All notable changes to pihole-ha, newest first. Versions are the `vMAJOR.MINOR.PATCH` release tags in git; the current one drives the "update available" badge in the HA panel.
 
+## v3.19.52 — 2026-11-30
+- Show the VIP holder on every node's panel
+
+## v3.19.51 — 2026-11-27
+- Release the VIP when the Pi-hole container stops
+- Name the last-pull temp file per process, not per script
+
+## v3.19.50 — 2026-11-26
+- Announce a VIP claim only when the address was actually added
+
+## v3.19.49 — 2026-11-26
+- Keep the DNS-only VIP when one gateway ping is lost
+
 ## v3.19.48 — 2026-11-19
 - Stop reading dig's timeout text as a resolved address
 

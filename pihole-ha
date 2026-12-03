@@ -192,7 +192,7 @@ ensure_ftl_running() {
 }
 
 declare -i activate_count=0 deactivate_count=0 stable_count=0
-declare -A peer_ping peer_dns peer_api peer_dhcp peer_leases peer_clients peer_auth
+declare -A peer_ping peer_dns peer_api peer_dhcp peer_leases peer_clients peer_auth peer_vip
 declare -A peer_password peer_sid peer_auth_warned peer_auth_next peer_auth_why peer_needs_pass
 declare -A publish_fail
 _auth_conf_mtime=""   # detects a SAVE even when the value is unchanged
@@ -721,7 +721,14 @@ announce_vip() {
     return 0
 }
 
+# VIP_ADDED says whether the last add_vip actually put the address on the
+# interface, as opposed to finding it already there. Callers that announce a
+# change notify only on the first: a claim that found the VIP in place sent
+# "DNS VIP ACQUIRED" a dozen times a day on a node that never lost it
+# (Discourse 86667 #240 -- vip_claim with no vip_remove and no vip_add).
+VIP_ADDED=false
 add_vip() {
+    VIP_ADDED=false
     [[ "$VIP_ENABLED" != "true" ]] && return 0
     if ! ensure_iface; then
         NOTIFY_TAG=vip_claim_failed notify "<b><font color='#e74c3c'>VIP CLAIM FAILED</font></b> <br> $LOCAL_IP: no network interface" &
@@ -733,6 +740,9 @@ add_vip() {
         # two managers on one address is worth saying out loud rather than
         # quietly counting it as ours.
         local _plen; _plen="$(vip_prefix)"
+        # Asked to add an address that is already there: the caller's own
+        # has_vip said otherwise a moment ago. Say so, with what it looked at.
+        log_info "event=vip_already_present ip=$VIP iface=$IFACE note=\"the caller saw it missing; nothing was changed\""
         if [[ -n "$_plen" && "$_plen" != "32" ]]; then
             log_warn "event=vip_foreign ip=$VIP iface=$IFACE prefix=/$_plen reason=\"this address is already configured with a prefix pihole-ha does not use — something else (keepalived?) is probably managing it; running both on one VIP will fight\""
         fi
@@ -751,6 +761,7 @@ add_vip() {
     fi
     announce_vip &
     log_info "event=vip_add ip=$VIP iface=$IFACE status=ok"
+    VIP_ADDED=true
     return 0
 }
 
@@ -965,9 +976,24 @@ check_peer() {
     if ping -c2 -i0.3 -W"$HEALTH_TIMEOUT" "$ip" >/dev/null 2>&1; then
         peer_ping[$ip]="true"
     else
-        peer_ping[$ip]="false"; peer_dns[$ip]="false"
+        peer_ping[$ip]="false"; peer_dns[$ip]="false"; peer_vip[$ip]="null"
         peer_api[$ip]="false"; peer_dhcp[$ip]="null"; peer_leases[$ip]="null"; peer_clients[$ip]="null"; peer_auth[$ip]="null"
         return
+    fi
+    # Whether a peer holds the VIP is something only that peer knows; ask it.
+    # The panel used to show the VIP only on the node it was opened from, so
+    # from a standby every card read "Standby" -- the holder included
+    # (Discourse 86667 #250). Asked before the DNS check: a node can hold the
+    # VIP while its DNS is down, and that is exactly when it matters.
+    if [[ "$ip" != "$LOCAL_IP" ]]; then
+        local _st
+        _st="$(curl -sf --max-time "${HEALTH_TIMEOUT:-2}" "http://${ip}:8887/api/status" 2>/dev/null)"
+        # Its own "node" object: the only vip_held followed by "},".
+        case "$_st" in
+            *'"vip_held":true},'*)  peer_vip[$ip]="true" ;;
+            *'"vip_held":false},'*) peer_vip[$ip]="false" ;;
+            *)                    peer_vip[$ip]="null" ;;
+        esac
     fi
     if nc -z -w"$HEALTH_TIMEOUT" "$ip" 53 >/dev/null 2>&1; then
         peer_dns[$ip]="true"
@@ -1400,9 +1426,9 @@ write_status() {
             local _why="${peer_auth_why[$ip]:-}"
             _why="${_why//\\/\\\\}"; _why="${_why//\"/\\\"}"
             local _why_json="null"; [[ -n "$_why" ]] && _why_json="\"${_why}\""
-            printf '%s"%s":{"role":"%s","priority":%d,"ping":%s,"dns":%s,"api":%s,"dhcp":%s,"leases":%s,"clients":%s,"auth":%s,"auth_why":%s,"needs_password":%s}' \
+            printf '%s"%s":{"role":"%s","priority":%d,"ping":%s,"dns":%s,"vip_held":%s,"api":%s,"dhcp":%s,"leases":%s,"clients":%s,"auth":%s,"auth_why":%s,"needs_password":%s}' \
                 "$sep" "$ip" "${ROLES[$i]}" "$((i+1))" \
-                "${peer_ping[$ip]:-null}" "${peer_dns[$ip]:-null}" \
+                "${peer_ping[$ip]:-null}" "${peer_dns[$ip]:-null}" "${peer_vip[$ip]:-null}" \
                 "${peer_api[$ip]:-null}" "${peer_dhcp[$ip]:-null}" \
                 "${peer_leases[$ip]:-null}" "${peer_clients[$ip]:-null}" \
                 "${peer_auth[$ip]:-null}" "$_why_json" \
@@ -1446,10 +1472,18 @@ dns_only_vip_cycle() {
         write_status "DNS-only - HA disabled"
         return
     fi
-    # LAN outage: don't hold a VIP we can't serve on.
+    # Gateway not answering: pause, as the DHCP loop does -- change nothing.
+    #
+    # This used to drop the VIP on a single missed ping. Routers drop ICMP
+    # under load, so the primary released the address, re-added it a cycle or
+    # two later, and sent "DNS VIP ACQUIRED" each time -- several a day, with
+    # DNS on the VIP dark in between (Discourse 86667 #234). Releasing gains
+    # nothing on a real outage either: a node cut off from the LAN cannot be
+    # reached at the address anyway, and with only the router down the clients
+    # on the LAN can still use it.
     if ! ping -c1 -W"$HEALTH_TIMEOUT" "$GATEWAY" >/dev/null 2>&1; then
+        log_warn "event=gateway_unreachable gateway=$GATEWAY mode=dns-only action=\"VIP left as it is\""
         activate_count=0; deactivate_count=0
-        has_vip && remove_vip
         write_status "DNS-only - LAN outage - gateway unreachable" "false"
         return
     fi
@@ -1465,7 +1499,7 @@ dns_only_vip_cycle() {
         if (( activate_count >= ACTIVATE_AFTER )); then
             local reason; reason="$(build_dns_reason)"
             log_info "event=vip_claim mode=dns-only reason=\"$reason\""
-            if add_vip; then
+            if add_vip && [[ "$VIP_ADDED" == "true" ]]; then
                 notify "<b><font color='#2ecc71'>$ROLE DNS VIP ACQUIRED</font></b> <br> <font color='#95a5a6'>$LOCAL_IP</font> now holds VIP <b>$VIP</b> <br> <font color='#e74c3c'>$reason</font>" &
             fi
             activate_count=0
@@ -1496,7 +1530,7 @@ dns_only_vip_cycle() {
                 if (( vip_orphan_count >= VIP_ORPHAN_AFTER )); then
                     log_warn "event=vip_orphaned ip=$VIP checks=$vip_orphan_count reason=\"a higher-priority node answers DNS but nothing answers for the VIP — claiming it so the address is served\""
                     vip_claimed_stranded=true
-                    add_vip && notify "<b><font color='#f39c12'>$ROLE CLAIMED STRANDED VIP</font></b> <br> <font color='#95a5a6'>$LOCAL_IP</font> took <b>$VIP</b>: nobody was answering for it" &
+                    add_vip && [[ "$VIP_ADDED" == "true" ]] && notify "<b><font color='#f39c12'>$ROLE CLAIMED STRANDED VIP</font></b> <br> <font color='#95a5a6'>$LOCAL_IP</font> took <b>$VIP</b>: nobody was answering for it" &
                     vip_orphan_count=0
                     write_status "DNS-only - holding VIP $VIP (claimed, nobody held it)"
                     return
