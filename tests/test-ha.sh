@@ -1500,6 +1500,61 @@ _hold_probe() {   # $1 = claimed-stranded?, $2 = heir's daemon alive?
         dns_only_vip_cycle
     '
 }
+# sounds2k, Discourse 86667 #234: "PRIMARY DNS VIP ACQUIRED" several times a
+# day. One missed gateway ping released the VIP; the next cycles took it back
+# and notified. Run the shipped cycle: primary, holding the VIP, ping lost.
+_gw_probe() {   # $1 = ping result (0 ok, 1 lost)
+    P_PING="$1" bash -c '
+        VIP=10.0.0.9; IFACE=eth0; VIP_ENABLED=true; HA_ENABLED=true
+        GATEWAY=10.0.0.1; MY_IDX=0; NODES=(10.0.0.2 10.0.0.3); LOCAL_IP=10.0.0.2
+        ROLE=PRIMARY; DEACTIVATE_AFTER=3; ACTIVATE_AFTER=2; HEALTH_TIMEOUT=1
+        activate_count=0; deactivate_count=0; vip_orphan_count=0
+        log_info() { :; }; log_warn() { echo "WARN $*"; }; notify() { echo NOTIFIED; }
+        ping() { return "$P_PING"; }
+        should_i_hold_vip() { return 0; }
+        has_vip() { [[ ! -e /nonexistent-released ]]; }
+        remove_vip() { echo RELEASED; }
+        add_vip() { echo ADDED; }
+        build_dns_reason() { echo x; }
+        write_status() { echo "STATUS: $1"; }
+        '"$(extract_fn "$SCRIPT_DIR/../pihole-ha" dns_only_vip_cycle)"'
+        dns_only_vip_cycle
+    '
+}
+assert_not_contains "a lost gateway ping does not release the VIP" "$(_gw_probe 1)" "RELEASED"
+assert_contains "it is logged instead" "$(_gw_probe 1)" "event=gateway_unreachable"
+assert_contains "and shown as an outage" "$(_gw_probe 1)" "STATUS: DNS-only - LAN outage"
+assert_not_contains "nothing is sent" "$(_gw_probe 1)" "NOTIFIED"
+assert_contains "a normal cycle still reports holding" "$(_gw_probe 0)" "STATUS: DNS-only - holding VIP"
+# sounds2k, Discourse 86667 #240: vip_claim with no vip_remove and no vip_add,
+# and a "DNS VIP ACQUIRED" each time. The cycle saw the VIP missing, add_vip
+# found it present and changed nothing, and the claim was announced anyway.
+# Shipped cycle and shipped add_vip; $1 = what add_vip's own check finds.
+_claim_probe() {
+    P_PRESENT="$1" bash -c '
+        VIP=10.0.0.9; IFACE=eth0; VIP_ENABLED=true; HA_ENABLED=true
+        GATEWAY=10.0.0.1; MY_IDX=0; NODES=(10.0.0.2 10.0.0.3); LOCAL_IP=10.0.0.2
+        ROLE=PRIMARY; DEACTIVATE_AFTER=3; ACTIVATE_AFTER=2; HEALTH_TIMEOUT=1
+        activate_count=1; deactivate_count=0; vip_orphan_count=0
+        log_info() { echo "LOG $*"; }; log_warn() { :; }; log_error() { :; }
+        notify() { echo NOTIFIED; }
+        ping() { return 0; }; should_i_hold_vip() { return 0; }
+        ensure_iface() { return 0; }; vip_prefix() { echo 32; }; announce_vip() { :; }
+        build_dns_reason() { echo x; }; write_status() { :; }
+        _n=0; _f="$(mktemp)"; rm -f "$_f"   # ip runs inside $(...): use a file
+        has_vip() { _n=$(( _n + 1 )); (( _n > 1 )) && [[ "$P_PRESENT" == yes || -e "$_f" ]]; }
+        ip() { : > "$_f"; }
+        '"$(extract_fn "$SCRIPT_DIR/../pihole-ha" add_vip)"'
+        '"$(extract_fn "$SCRIPT_DIR/../pihole-ha" dns_only_vip_cycle)"'
+        dns_only_vip_cycle; wait; rm -f "$_f"
+    '
+}
+assert_not_contains "a claim that finds the VIP already there sends nothing" \
+    "$(_claim_probe yes)" "NOTIFIED"
+assert_contains "and logs that it was already there" "$(_claim_probe yes)" "event=vip_already_present"
+assert_contains "a claim that adds the VIP still notifies" "$(_claim_probe no)" "NOTIFIED"
+assert_not_contains "with no failure along the way" "$(_claim_probe no)" "verify_failed"
+assert_contains "and logs the add" "$(_claim_probe no)" "event=vip_add"
 assert_contains "a stranded VIP is kept while the heir's daemon is down" \
     "$(_hold_probe true no)" "its HA daemon is not running"
 assert_not_contains "and is not released"          "$(_hold_probe true no)"  "RELEASED"
@@ -1868,6 +1923,48 @@ assert_contains "the DNS-only branch precedes the DHCP labels" \
     "$(sed -n '/var dnsOnly = statusData.dhcp_ha === false/,/dhcpActive && isDesignatedMaster/p' "$SCRIPT_DIR/../ha.js")" \
     "Serving DNS (VIP)"
 
+
+# ============================================================
+# Every node's panel shows which node holds the VIP
+# ------------------------------------------------------------
+# A node knows only its own interface, and the card used just that: opened on
+# the standby, every card read "Standby" while the primary was serving the VIP
+# (seh2000, Discourse 86667 #250). Each peer now reports its own.
+# $1 = what the peer's /api/status returns. Shipped check_peer.
+_peer_vip_probe() {
+    P_ST="$1" bash -c '
+        LOCAL_IP=10.0.0.3; HEALTH_TIMEOUT=1
+        declare -A peer_ping peer_dns peer_api peer_dhcp peer_leases peer_clients peer_auth peer_vip
+        ping() { return 0; }; nc() { return 1; }
+        curl() { [[ -n "$P_ST" ]] && printf "%s" "$P_ST" || return 7; }
+        '"$(extract_fn "$SCRIPT_DIR/../pihole-ha" check_peer)"'
+        check_peer 10.0.0.2; echo "${peer_vip[10.0.0.2]}"
+    '
+}
+# A standby lists its peers too, so its peers block can say true about the holder.
+_st_holder='{"ha_enabled":true,"node":{"ip":"10.0.0.2","vip_held":true},"peers":{"10.0.0.3":{"dns":true,"vip_held":false,"api":true}}}'
+_st_standby='{"ha_enabled":true,"node":{"ip":"10.0.0.2","vip_held":false},"peers":{"10.0.0.3":{"dns":true,"vip_held":true,"api":true}}}'
+assert_eq "a peer that holds the VIP is recorded as holding it" "true"  "$(_peer_vip_probe "$_st_holder")"
+assert_eq "one that does not is not, whatever it says about others" "false" "$(_peer_vip_probe "$_st_standby")"
+assert_eq "no answer is unknown, not false"                    "null"  "$(_peer_vip_probe "")"
+assert_contains "and the status file carries it per peer" \
+    "$(cat "$SCRIPT_DIR/../pihole-ha")" '"dns":%s,"vip_held":%s,"api":%s'
+# Shipped vipHeld expression from ha.js. $1 isLocal, $2 node.vip_held, $3 peer.vip_held
+_vipheld_expr="$(sed -n '/var vipHeld = /,/;$/p' "$SCRIPT_DIR/../ha.js")"
+_vipheld_probe() {
+    node -e '
+        var isLocal = process.argv[1] === "true", vipEnabled = true;
+        var j = function (v) { return v === "undef" ? undefined : JSON.parse(v); };
+        var statusData = { node: { vip_held: j(process.argv[2]) } };
+        var peer = { vip_held: j(process.argv[3]) };
+        '"$_vipheld_expr"'
+        console.log(vipHeld ? "held" : "not");
+    ' "$1" "$2" "$3"
+}
+assert_eq "the holder shows as holding from the standby's panel" "held" "$(_vipheld_probe false false true)"
+assert_eq "this node still shows its own"                       "held" "$(_vipheld_probe true true false)"
+assert_eq "a peer is not credited with this node's VIP"         "not"  "$(_vipheld_probe false true false)"
+assert_eq "an older peer that does not report it is not guessed" "not" "$(_vipheld_probe false false undef)"
 # ============================================================
 # The HA page renders inside the PI-HOLE container, so it needs what it reads
 # ------------------------------------------------------------
@@ -1957,7 +2054,7 @@ _entrypoint_probe() {   # $1 = PIHOLE_HA_ENTRYPOINT, $2 = "custom" if /custom-en
     P_EP="$1" P_CUSTOM="$2" bash -c '
         PIHOLE_HA_ENTRYPOINT="$P_EP"
         # the real resolution block, lifted from the script
-        '"$(sed -n '/^_real_entrypoint=/,/^exec "\$_real_entrypoint"/p' "$SCRIPT_DIR/../docker/pihole-ha-inject-docker.sh" | sed 's/^exec /echo EXEC /; s/\[\[ -x \/custom-entrypoint.sh \]\]/[[ "$P_CUSTOM" == custom ]]/')"'
+        '"$(sed -n '/^_real_entrypoint=/,/^"\$_real_entrypoint" "\$@" &$/p' "$SCRIPT_DIR/../docker/pihole-ha-inject-docker.sh" | sed 's/^"\$_real_entrypoint" "\$@" &$/echo EXEC "$_real_entrypoint"/; s/\[\[ -x \/custom-entrypoint.sh \]\]/[[ "$P_CUSTOM" == custom ]]/')"'
     ' 2>/dev/null | tail -1
 }
 assert_contains "a combined image hands off to its own entrypoint" \
@@ -3811,7 +3908,7 @@ assert_contains "so is a cluster with HA switched off" "$_hoff" "left:FTLCONF_dh
 assert_contains "quoted values in nodes.conf are read" \
     "$(_run_wrap 'HA_ENABLED="true"\nDHCP_HA="true"\n')" "ignoring FTLCONF_dhcp_active"
 assert_true "it runs before FTL is started" \
-    [ "$(grep -n '^_ha_conf=' "$_wrap" | cut -d: -f1)" -lt "$(grep -n '^exec "\$_real_entrypoint"' "$_wrap" | cut -d: -f1)" ]
+    [ "$(grep -n '^_ha_conf=' "$_wrap" | cut -d: -f1)" -lt "$(grep -n '^"\$_real_entrypoint" "\$@" &$' "$_wrap" | cut -d: -f1)" ]
 # Package and LXC installs can read the running server's environment directly.
 _ef="$(sed -n '/^platform_dhcp_env_forced()/,/^}/p' "$SCRIPT_DIR/../pihole-ha-platform")"
 assert_contains "the running server's environment is what is read" "$_ef" '/proc/$pid/environ'
@@ -4199,6 +4296,37 @@ assert_contains "some other reply is never read as 'no password'" \
     "$(_pa_auth http://localhost:80 '<html>"moved"</html>')" "rc=2"
 assert_contains "and the refusal names what was tried" \
     "$(_pa_auth http://nowhere:1 x)" "http://localhost:80 (curl rc=7), https://localhost:443 (curl rc=7), http://127.0.0.1:80 (curl rc=7)"
+
+echo; echo "=== The VIP is released when the Pi-hole container stops ==="
+
+# sounds2k, Discourse 86667 #245: restarting the Pi-hole container SIGKILLs the
+# sidecar (shared PID namespace), so the VIP stayed bound to a node whose DNS
+# was down; the standby took it as well. Measured on a replica: 43s with both
+# nodes holding it before, none after. Shipped function, stubbed ip.
+_wr="$SCRIPT_DIR/../docker/pihole-ha-inject-docker.sh"
+_rv_probe() {   # $1 = what "ip addr show" prints for the interface
+    local d; d="$(mktemp -d)"
+    printf 'VIP=10.0.0.9\nVIP_ENABLED=%s\nGATEWAY=10.0.0.1\n' "${2:-true}" > "$d/nodes.conf"
+    ( _ha_conf="$d/nodes.conf"
+      eval "$(sed -n '/^_ha_release_vip() ($/,/^)$/p' "$_wr")"
+      P_SHOW="$1"
+      ip() { case "$*" in "-o route get"*) echo "10.0.0.1 dev eth7 src 10.0.0.2" ;;
+                          "-4 addr show"*) printf '%s\n' "$P_SHOW" ;;
+                          "addr del"*) echo "DEL $*" ;; esac; }
+      _ha_release_vip )
+    rm -rf "$d"
+}
+assert_contains "a held VIP is deleted from the gateway's interface" \
+    "$(_rv_probe '    inet 10.0.0.9/32 scope global eth7')" "DEL addr del 10.0.0.9/32 dev eth7"
+assert_not_contains "an address it does not hold is left alone" \
+    "$(_rv_probe '    inet 10.0.0.2/24 brd 10.0.0.255 scope global eth7')" "DEL"
+assert_not_contains "the same address with another prefix is not ours to remove" \
+    "$(_rv_probe '    inet 10.0.0.9/24 scope global eth7')" "DEL"
+assert_not_contains "nothing is touched with the VIP switched off" \
+    "$(_rv_probe '    inet 10.0.0.9/32 scope global eth7' false)" "DEL"
+assert_not_contains "Pi-hole is no longer exec'd, so the wrapper sees the stop" \
+    "$(grep -v '^ *#' "$_wr")" 'exec "$_real_entrypoint"'
+assert_contains "a stop releases the VIP before Pi-hole is told" "$(cat "$_wr")" 'trap _ha_stop TERM INT'
 
 echo; echo "=== Templates compile ==="
 _lp2lua() {

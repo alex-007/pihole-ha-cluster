@@ -144,5 +144,46 @@ if [[ -z "$_real_entrypoint" ]]; then
         _real_entrypoint=start.sh
     fi
 fi
+# Release the VIP whenever this container stops.
+#
+# The sidecar shares this container's PID namespace, so when Pi-hole stops --
+# docker restart, an update, the pihole-unbound restart people do after one --
+# the kernel SIGKILLs the sidecar with it. Its own release on shutdown never
+# runs, and with host networking the address stays on the host's interface,
+# bound to a node whose DNS is down. The standby then takes it as well; two
+# hosts answer ARP for it, and when the primary is back it finds the address
+# already there and keeps it without a word (Discourse 86667 #245, reproduced:
+# both nodes held the VIP for 43s). This wrapper is the only process that sees
+# the stop coming, so it hands the address back first, then lets Pi-hole stop.
+_ha_release_vip() (
+    # Same trusted shell config as the boot guard; keep its values local.
+    [[ -r "$_ha_conf" ]] || return 0
+    unset VIP_ENABLED VIP GATEWAY
+    . "$_ha_conf" || return 1
+    [[ "$VIP_ENABLED" == "true" && -n "$VIP" && -n "$GATEWAY" ]] || return 0
+    local iface
+    iface="$(ip -o route get "$GATEWAY" 2>/dev/null | sed -n 's/.*dev \([^ ]*\).*/\1/p')"
+    [[ -n "$iface" ]] || return 0
+    ip -4 addr show dev "$iface" 2>/dev/null | grep -Fq "inet $VIP/32 " || return 0
+    ip addr del "$VIP/32" dev "$iface" 2>/dev/null \
+        && echo "pihole-ha-inject: released VIP $VIP from $iface — Pi-hole is stopping, and the pihole-ha sidecar stops with it before it can"
+)
 echo "pihole-ha-inject: handing off to $_real_entrypoint"
-exec "$_real_entrypoint" "$@"
+"$_real_entrypoint" "$@" &
+_ha_child=$!
+_ha_interrupted=false
+_ha_stop() {
+    _ha_interrupted=true
+    _ha_release_vip
+    kill -TERM "$_ha_child" 2>/dev/null
+}
+trap _ha_stop TERM INT
+trap _ha_release_vip EXIT
+# Wait at least once even if the child exits immediately. A trapped signal
+# interrupts wait, so retry to collect the child's actual exit status.
+while :; do
+    _ha_interrupted=false
+    wait "$_ha_child"; _ha_rc=$?
+    [[ "$_ha_interrupted" == true ]] || break
+done
+exit "$_ha_rc"
