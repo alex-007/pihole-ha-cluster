@@ -2,6 +2,12 @@
 
 All notable changes to pihole-ha, newest first. Versions are the `vMAJOR.MINOR.PATCH` release tags in git; the current one drives the "update available" badge in the HA panel.
 
+## v3.19.54 — 2026-12-16
+- Forward the Pi-hole session, not another app's cookie
+
+## v3.19.53 — 2026-12-16
+- Say why a Pushover save or test failed
+
 ## v3.19.52 — 2026-11-30
 - Show the VIP holder on every node's panel
 
